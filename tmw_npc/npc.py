@@ -111,7 +111,9 @@ class NpcBot:
     # ------------------------------------------------------------------
 
     def _sender_ignored(self, sender: str) -> bool:
-        return not sender or sender.lower() in self.ignored
+        # '#' senders are chat channels, not players.
+        return (not sender or sender.startswith('#') or
+                sender.lower() in self.ignored)
 
     def _queue_text(self, key: str, channel: str, sender: str,
                     text: str) -> None:
@@ -281,6 +283,8 @@ class NpcBot:
             self.char_name, world=creds.get('world', ''))
         if ok:
             self.home = (self.client.player.x, self.client.player.y)
+            # Fresh session: drop buffered input and conversation state.
+            self.pending.clear()
             self.histories.clear()
             self._schedule_wander()
             log.info('Logged in as %s on %s (%d,%d)',
@@ -294,8 +298,17 @@ class NpcBot:
         self._worker.start()
         delay = self.cfg['reconnect_delay']
         while True:
-            if not self._connect(creds):
-                log.warning('Login failed, retrying in %.0fs', delay)
+            try:
+                connected = self._connect(creds)
+            except Exception as e:
+                log.warning('Connect failed: %s', e)
+                connected = False
+            if not connected:
+                log.warning('Retrying login in %.0fs', delay)
+                try:
+                    self.client.disconnect()
+                except Exception:
+                    pass
                 time.sleep(delay)
                 delay = min(delay * 2, self.cfg['reconnect_max_delay'])
                 continue
