@@ -88,7 +88,8 @@ class NpcBot:
             endpoint=cfg['llm_endpoint'],
             model=cfg['llm_model'],
             token=llm_token(cfg),
-            timeout=cfg['llm_timeout'])
+            timeout=cfg['llm_timeout'],
+            disable_thinking=cfg['llm_disable_thinking'])
 
         self.password = password_for_safety_check(cfg['credentials_file'])
 

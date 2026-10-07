@@ -20,18 +20,24 @@ class LlmError(Exception):
 
 class ChatClient:
     def __init__(self, endpoint: str, model: str, token: str,
-                 timeout: float = 30.0):
+                 timeout: float = 30.0, disable_thinking: bool = False):
         self.endpoint = endpoint
         self.model = model
         self.token = token
         self.timeout = timeout
+        self.disable_thinking = disable_thinking
 
     def complete(self, messages: list[dict]) -> str:
         """Send ``messages`` and return the assistant reply text."""
-        body = json.dumps({
+        payload = {
             'model': self.model,
             'messages': messages,
-        }).encode('utf-8')
+        }
+        if self.disable_thinking:
+            # Qwen3 spends hundreds of hidden reasoning tokens before
+            # answering; that turns a chat reply into a 15-30s wait.
+            payload['chat_template_kwargs'] = {'enable_thinking': False}
+        body = json.dumps(payload).encode('utf-8')
         req = urllib.request.Request(
             self.endpoint,
             data=body,

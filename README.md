@@ -65,6 +65,9 @@ See `npc-config.example.json` for every option. Highlights:
 - `system_prompt` / `system_prompt_file`: personality. A literal
   `{name}` in the prompt is replaced by the character name.
 - `llm_model`, `llm_endpoint`, `llm_token_env`: the backend.
+  `llm_disable_thinking` (default true) sends
+  `chat_template_kwargs.enable_thinking=false`, which Qwen3 needs to
+  reply in seconds instead of thinking for half a minute first.
 - `min_reply_interval`, `sender_cooldown`: rate limits.
 - `wander`, `wander_radius`, `wander_min_interval`,
   `wander_max_interval`: ambient movement around the login spot.

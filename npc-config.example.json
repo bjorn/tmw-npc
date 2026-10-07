@@ -5,6 +5,7 @@
     "llm_model": "Qwen/Qwen3.6-35B-A3B-FP8",
     "llm_token_env": "HETZNER_INFERENCE_TOKEN",
     "llm_timeout": 30,
+    "llm_disable_thinking": true,
     "system_prompt_file": "",
     "reply_to_whispers": true,
     "reply_to_mentions": true,

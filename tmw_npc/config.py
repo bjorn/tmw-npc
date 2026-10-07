@@ -38,6 +38,9 @@ DEFAULTS: dict = {
     'llm_model': 'Qwen/Qwen3.6-35B-A3B-FP8',
     'llm_token_env': 'HETZNER_INFERENCE_TOKEN',
     'llm_timeout': 30.0,
+    # Send chat_template_kwargs.enable_thinking=false. On by default:
+    # reasoning traces only slow a chat NPC down.
+    'llm_disable_thinking': True,
 
     # Personality. system_prompt_file wins over system_prompt when set
     # and readable. The literal {name} is replaced by the char name.
