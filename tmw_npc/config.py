@@ -42,6 +42,14 @@ DEFAULTS: dict = {
     # reasoning traces only slow a chat NPC down.
     'llm_disable_thinking': True,
 
+    # Afterthought pass: this many idle seconds after a quick reply,
+    # a thinking-enabled call on a separate worker decides whether a
+    # follow-up line is worth saying. New input cancels the pending
+    # pass for that conversation.
+    'afterthought': True,
+    'afterthought_delay': 20.0,
+    'afterthought_timeout': 120.0,
+
     # Personality. system_prompt_file wins over system_prompt when set
     # and readable. The literal {name} is replaced by the char name.
     'system_prompt': DEFAULT_SYSTEM_PROMPT,

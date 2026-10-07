@@ -24,6 +24,7 @@ from tmw_mcp.game import GameClient
 
 from .chatlogic import (
     BUILTIN_IGNORED_SENDERS,
+    build_afterthought_messages,
     build_mention_pattern,
     build_messages,
     build_system_prompt,
@@ -56,6 +57,7 @@ class LlmJob:
     sender: str
     user_text: str      # combined lines, for the history
     messages: list      # full payload for the completions API
+    kind: str = 'reply'  # 'reply' (fast) or 'afterthought' (thinking)
 
 
 @dataclass
@@ -66,6 +68,7 @@ class LlmResult:
     sender: str
     user_text: str
     reply: str          # empty on failure
+    kind: str = 'reply'
 
 
 class NpcBot:
@@ -90,18 +93,33 @@ class NpcBot:
             token=llm_token(cfg),
             timeout=cfg['llm_timeout'],
             disable_thinking=cfg['llm_disable_thinking'])
+        # The afterthought pass thinks slowly on its own thread so a
+        # 30-60s pondering never delays the next quick reply.
+        self.llm_slow = None
+        if cfg['afterthought']:
+            self.llm_slow = ChatClient(
+                endpoint=cfg['llm_endpoint'],
+                model=cfg['llm_model'],
+                token=llm_token(cfg),
+                timeout=cfg['afterthought_timeout'],
+                disable_thinking=False)
 
         self.password = password_for_safety_check(cfg['credentials_file'])
 
         # All of the below is owned by the game thread except
-        # _jobs/_results which are thread-safe queues.
+        # _jobs/_slow_jobs/_results which are thread-safe queues.
         self.pending: dict[str, PendingReply] = {}
         self.histories: dict[str, list] = {}
+        self._afterthoughts: dict[str, float] = {}  # key -> due time
         self._jobs: queue.Queue = queue.Queue()
+        self._slow_jobs: queue.Queue = queue.Queue()
         self._results: queue.Queue = queue.Queue()
         self._worker_stop = threading.Event()
         self._worker = threading.Thread(
             target=self._llm_worker, name='tmw-npc-llm', daemon=True)
+        self._slow_worker = threading.Thread(
+            target=self._slow_llm_worker, name='tmw-npc-llm-slow',
+            daemon=True)
 
         self.client: GameClient | None = None
         self.home: tuple[int, int] | None = None
@@ -121,6 +139,8 @@ class NpcBot:
         """Buffer a line for later dispatch, merging with pending text."""
         if self._sender_ignored(sender) or not text:
             return
+        # New input supersedes any reflection still pending.
+        self._afterthoughts.pop(key, None)
         p = self.pending.get(key)
         if p is None:
             p = PendingReply(key=key, channel=channel, sender=sender,
@@ -194,7 +214,63 @@ class NpcBot:
                 log.error('Unexpected LLM error: %s', e, exc_info=True)
             self._results.put(LlmResult(
                 key=job.key, channel=job.channel, sender=job.sender,
-                user_text=job.user_text, reply=reply))
+                user_text=job.user_text, reply=reply, kind=job.kind))
+
+    def _slow_llm_worker(self) -> None:
+        """Afterthought worker: thinking-enabled calls off the fast path."""
+        while not self._worker_stop.is_set():
+            try:
+                job = self._slow_jobs.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            reply = ''
+            try:
+                reply = self.llm_slow.complete(job.messages)
+            except LlmError as e:
+                log.warning('Afterthought error for %s: %s',
+                            job.sender, e)
+            except Exception as e:
+                log.error('Unexpected afterthought error: %s', e,
+                          exc_info=True)
+            self._results.put(LlmResult(
+                key=job.key, channel=job.channel, sender=job.sender,
+                user_text='', reply=reply, kind=job.kind))
+
+    def _dispatch_afterthoughts(self) -> None:
+        """Queue due reflection passes on the slow worker."""
+        if self.llm_slow is None:
+            return
+        now = time.monotonic()
+        for key, due in list(self._afterthoughts.items()):
+            if now < due:
+                continue
+            del self._afterthoughts[key]
+            history = self.histories.get(key)
+            if not history:
+                continue
+            prefix, sender = key.split(':', 1)
+            channel = 'whisper' if prefix == 'w' else 'public'
+            messages = build_afterthought_messages(
+                self.system_prompt, history)
+            log.info('Pondering a follow-up for %s', sender)
+            self._slow_jobs.put(LlmJob(
+                key=key, channel=channel, sender=sender,
+                user_text='', messages=messages, kind='afterthought'))
+
+    def _send_reply(self, channel: str, sender: str, reply: str) -> bool:
+        """Emit one line into the game. Returns True on success."""
+        client = self.client
+        try:
+            if channel == 'whisper':
+                client.whisper(sender, reply)
+            elif self.cfg['address_in_public']:
+                client.say(f'{sender}: {reply}')
+            else:
+                client.say(reply)
+        except (ConnectionError, OSError) as e:
+            log.error('Failed to send reply: %s', e)
+            return False
+        return True
 
     def _drain_results(self) -> None:
         """Send finished replies and update conversation history."""
@@ -215,25 +291,27 @@ class NpcBot:
             if self.password and self.password in reply:
                 log.warning('Blocked reply leaking credentials')
                 continue
-            try:
-                if res.channel == 'whisper':
-                    client.whisper(res.sender, reply)
-                else:
-                    if self.cfg['address_in_public']:
-                        client.say(f'{res.sender}: {reply}')
-                    else:
-                        client.say(reply)
-            except (ConnectionError, OSError) as e:
-                log.error('Failed to send reply: %s', e)
+            if res.kind == 'afterthought':
+                if reply.lstrip('*.\'" ').upper().startswith('NOTHING'):
+                    log.info('Afterthought for %s: nothing to add',
+                             res.key)
+                    continue
+            if not self._send_reply(res.channel, res.sender, reply):
                 continue
-            log.info('Replied to %s via %s: %s',
-                     res.sender, res.channel, reply)
+            log.info('Replied to %s via %s%s: %s', res.sender,
+                     res.channel,
+                     ' (afterthought)' if res.kind == 'afterthought'
+                     else '', reply)
             history = self.histories.setdefault(res.key, [])
-            history.append({'role': 'user', 'content':
-                            f'{res.sender}: {res.user_text}'})
+            if res.kind == 'reply':
+                history.append({'role': 'user', 'content':
+                                f'{res.sender}: {res.user_text}'})
             history.append({'role': 'assistant', 'content': reply})
             self.histories[res.key] = trim_history(
                 history, self.cfg['history_length'])
+            if res.kind == 'reply' and self.llm_slow is not None:
+                self._afterthoughts[res.key] = (
+                    time.monotonic() + self.cfg['afterthought_delay'])
 
     # ------------------------------------------------------------------
     # Ambient wandering (game thread)
@@ -287,6 +365,7 @@ class NpcBot:
             # Fresh session: drop buffered input and conversation state.
             self.pending.clear()
             self.histories.clear()
+            self._afterthoughts.clear()
             self._schedule_wander()
             log.info('Logged in as %s on %s (%d,%d)',
                      self.client.player.char_name,
@@ -297,6 +376,8 @@ class NpcBot:
     def run(self, creds: dict) -> None:
         """Run forever, reconnecting with backoff after drops."""
         self._worker.start()
+        if self.llm_slow is not None:
+            self._slow_worker.start()
         delay = self.cfg['reconnect_delay']
         while True:
             try:
@@ -337,6 +418,7 @@ class NpcBot:
                     log.error('Event handler error: %s', e, exc_info=True)
 
             self._dispatch_pending()
+            self._dispatch_afterthoughts()
             self._drain_results()
             self._maybe_wander()
             client._advance_path()

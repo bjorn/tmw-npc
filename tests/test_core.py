@@ -9,6 +9,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tmw_npc.chatlogic import (
+    build_afterthought_messages,
     build_mention_pattern,
     build_messages,
     build_system_prompt,
@@ -116,6 +117,14 @@ class ChatLogicTest(unittest.TestCase):
         self.assertEqual(msgs[1]['content'], 'old')
         self.assertEqual(msgs[-1],
                          {'role': 'user', 'content': 'Alice: hi\nthere'})
+
+    def test_build_afterthought_messages(self):
+        msgs = build_afterthought_messages(
+            'SYS', [{'role': 'user', 'content': 'old'}])
+        self.assertEqual(msgs[0], {'role': 'system', 'content': 'SYS'})
+        self.assertEqual(msgs[1]['content'], 'old')
+        self.assertEqual(msgs[-1]['role'], 'user')
+        self.assertIn('NOTHING', msgs[-1]['content'])
 
 
 class ConfigTest(unittest.TestCase):

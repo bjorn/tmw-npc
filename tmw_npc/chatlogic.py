@@ -19,6 +19,15 @@ DEFAULT_SYSTEM_PROMPT = (
 # feed but should never trigger a reply.
 BUILTIN_IGNORED_SENDERS = {'server', 'gm'}
 
+# Asked some idle seconds after a quick reply, on a thinking-enabled
+# call. The model either speaks one more line in character or answers
+# literally NOTHING.
+AFTERTHOUGHT_INSTRUCTION = (
+    'You answered quickly. Take a moment to reflect on the '
+    'conversation so far: is there something worth adding, clarifying '
+    'or correcting? If yes, say ONLY that additional line, in '
+    'character. If no, reply with exactly the word: NOTHING')
+
 
 def split_chat_message(message: str) -> tuple[str, str]:
     """Split a being-chat line into (sender, text).
@@ -92,3 +101,15 @@ def build_messages(system_prompt: str, history: list[dict],
     return ([{'role': 'system', 'content': system_prompt}] +
             history +
             [{'role': 'user', 'content': content}])
+
+
+def build_afterthought_messages(system_prompt: str, history: list[dict]
+                                ) -> list[dict]:
+    """Assemble the payload for a delayed second-thought pass.
+
+    The instruction is a synthetic user turn; it never enters the
+    stored history.
+    """
+    return ([{'role': 'system', 'content': system_prompt}] +
+            history +
+            [{'role': 'user', 'content': AFTERTHOUGHT_INSTRUCTION}])

@@ -69,6 +69,10 @@ See `npc-config.example.json` for every option. Highlights:
   `chat_template_kwargs.enable_thinking=false`, which Qwen3 needs to
   reply in seconds instead of thinking for half a minute first.
 - `min_reply_interval`, `sender_cooldown`: rate limits.
+- `afterthought`, `afterthought_delay`, `afterthought_timeout`: after
+  this many idle seconds following a quick reply, a separate
+  thinking-enabled call decides whether a follow-up line is worth
+  saying; new input cancels it. Costs one extra LLM call per reply.
 - `wander`, `wander_radius`, `wander_min_interval`,
   `wander_max_interval`: ambient movement around the login spot.
 - `ignore_senders`: names that never get a reply.
