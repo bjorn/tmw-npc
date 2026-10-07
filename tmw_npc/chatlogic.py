@@ -1,0 +1,94 @@
+"""Pure helpers for parsing game chat and shaping LLM replies.
+
+Kept free of tmw_mcp imports so every function here is unit-testable
+without a game connection.
+"""
+
+import re
+
+DEFAULT_SYSTEM_PROMPT = (
+    'You are {name}, a friendly adventurer hanging out in The Mana '
+    'World, a retro open-source MMORPG. You chat casually with other '
+    'players about the game, quests, items and life in general. '
+    'Keep replies short, one or two sentences at most. Stay in '
+    'character and never mention that you are an AI or a bot. '
+    'Do not use emojis or markdown.'
+)
+
+# Non-player senders that show up as "X : text" in the public chat
+# feed but should never trigger a reply.
+BUILTIN_IGNORED_SENDERS = {'server', 'gm'}
+
+
+def split_chat_message(message: str) -> tuple[str, str]:
+    """Split a being-chat line into (sender, text).
+
+    tmwAthena prepends the speaker to public chat as ``Name : text``.
+    Lines without the separator yield an empty sender.
+    """
+    sender, sep, text = message.partition(' : ')
+    if not sep:
+        return '', message.strip()
+    return sender.strip(), text.strip()
+
+
+def build_mention_pattern(char_name: str) -> re.Pattern:
+    """Match a case-insensitive whole-word mention of the character."""
+    return re.compile(r'\b' + re.escape(char_name) + r'\b',
+                      re.IGNORECASE)
+
+
+def build_system_prompt(template: str, char_name: str) -> str:
+    """Instantiate the configured prompt template for ``char_name``.
+
+    A ``{name}`` placeholder in the template is replaced; otherwise a
+    line stating the character name is appended.
+    """
+    if '{name}' in template:
+        return template.format(name=char_name)
+    return (template.rstrip() +
+            f'\n\nYou are playing the character {char_name}.')
+
+
+def clean_reply(text: str, max_chars: int,
+                char_name: str = '') -> str:
+    """Make raw LLM output safe to send as one chat line.
+
+    Strips surrounding quotes, a echoed ``OwnName:`` prefix, collapses
+    newlines and whitespace, and truncates to ``max_chars``.
+    """
+    text = text.strip()
+    # Remove one layer of wrapping quotes some models add.
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in '"\'':
+        text = text[1:-1].strip()
+    # Models sometimes imitate the "Name : text" wire format.
+    if char_name:
+        prefix = re.match(r'^' + re.escape(char_name) + r'\s*[:：]\s*',
+                          text, flags=re.IGNORECASE)
+        if prefix:
+            text = text[prefix.end():]
+    text = ' '.join(text.split())
+    if len(text) > max_chars:
+        text = text[:max_chars].rstrip()
+    return text
+
+
+def trim_history(history: list[dict], max_messages: int) -> list[dict]:
+    """Bound a conversation history to the last ``max_messages`` entries."""
+    if max_messages <= 0:
+        return []
+    return history[-max_messages:]
+
+
+def build_messages(system_prompt: str, history: list[dict],
+                   sender: str, texts: list[str]) -> list[dict]:
+    """Assemble the chat-completions ``messages`` payload.
+
+    ``texts`` are the queued lines from one sender, combined into a
+    single user message prefixed with the sender name so multi-user
+    conversations stay attributable.
+    """
+    content = f'{sender}: ' + '\n'.join(texts)
+    return ([{'role': 'system', 'content': system_prompt}] +
+            history +
+            [{'role': 'user', 'content': content}])

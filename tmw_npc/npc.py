@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+"""LLM-backed NPC bot for The Mana World.
+
+Logs in as a configured character, idles in place with occasional
+ambient wandering, and answers whispers plus public chat lines that
+mention the character name. Replies come from an OpenAI-compatible
+chat completions endpoint (the Hetzner inference API by default).
+
+Usage:
+    tmw-npc [--config npc-config.json] [--verbose]
+"""
+
+import argparse
+import logging
+import queue
+import random
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+
+from tmw_mcp.credentials import load_credentials, password_for_safety_check
+from tmw_mcp.game import GameClient
+
+from .chatlogic import (
+    BUILTIN_IGNORED_SENDERS,
+    build_mention_pattern,
+    build_messages,
+    build_system_prompt,
+    clean_reply,
+    split_chat_message,
+    trim_history,
+)
+from .config import load_config, llm_token, resolve_system_prompt
+from .llm import ChatClient, LlmError
+from .ratelimit import RateLimiter
+
+log = logging.getLogger('tmw_npc')
+
+
+@dataclass
+class PendingReply:
+    """Buffered incoming lines for one conversation, awaiting dispatch."""
+    key: str            # 'w:Name' for whispers, 'p:Name' for public chat
+    channel: str        # 'whisper' or 'public'
+    sender: str
+    texts: list[str] = field(default_factory=list)
+    first_seen: float = 0.0
+
+
+@dataclass
+class LlmJob:
+    """One dispatched conversation turn for the worker thread."""
+    key: str
+    channel: str
+    sender: str
+    user_text: str      # combined lines, for the history
+    messages: list      # full payload for the completions API
+
+
+@dataclass
+class LlmResult:
+    """Worker output, consumed on the game thread."""
+    key: str
+    channel: str
+    sender: str
+    user_text: str
+    reply: str          # empty on failure
+
+
+class NpcBot:
+    """Ties the GameClient event stream to the LLM worker."""
+
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.char_name = cfg['char_name']
+        self.system_prompt = build_system_prompt(
+            resolve_system_prompt(cfg), self.char_name)
+        self.mention = build_mention_pattern(self.char_name)
+        self.ignored = {s.lower() for s in cfg.get('ignore_senders') or []}
+        self.ignored |= BUILTIN_IGNORED_SENDERS
+        self.ignored.add(self.char_name.lower())
+
+        self.rate = RateLimiter(
+            min_interval=cfg['min_reply_interval'],
+            sender_cooldown=cfg['sender_cooldown'])
+        self.llm = ChatClient(
+            endpoint=cfg['llm_endpoint'],
+            model=cfg['llm_model'],
+            token=llm_token(cfg),
+            timeout=cfg['llm_timeout'])
+
+        self.password = password_for_safety_check(cfg['credentials_file'])
+
+        # All of the below is owned by the game thread except
+        # _jobs/_results which are thread-safe queues.
+        self.pending: dict[str, PendingReply] = {}
+        self.histories: dict[str, list] = {}
+        self._jobs: queue.Queue = queue.Queue()
+        self._results: queue.Queue = queue.Queue()
+        self._worker_stop = threading.Event()
+        self._worker = threading.Thread(
+            target=self._llm_worker, name='tmw-npc-llm', daemon=True)
+
+        self.client: GameClient | None = None
+        self.home: tuple[int, int] | None = None
+        self.next_wander_at = 0.0
+
+    # ------------------------------------------------------------------
+    # Incoming events (game thread)
+    # ------------------------------------------------------------------
+
+    def _sender_ignored(self, sender: str) -> bool:
+        return not sender or sender.lower() in self.ignored
+
+    def _queue_text(self, key: str, channel: str, sender: str,
+                    text: str) -> None:
+        """Buffer a line for later dispatch, merging with pending text."""
+        if self._sender_ignored(sender) or not text:
+            return
+        p = self.pending.get(key)
+        if p is None:
+            p = PendingReply(key=key, channel=channel, sender=sender,
+                             first_seen=time.monotonic())
+            self.pending[key] = p
+        p.texts.append(text)
+        log.info('Queued %s from %s: %s', channel, sender, text)
+
+    def handle_event(self, etype: str, data) -> None:
+        """Route one GameClient event into pending replies or actions."""
+        client = self.client
+        if etype == 'whisper' and self.cfg['reply_to_whispers']:
+            self._queue_text(f'w:{data.sender}', 'whisper',
+                             data.sender, data.message)
+        elif etype == 'chat' and self.cfg['reply_to_mentions']:
+            if data.block_id == 0:
+                return  # our own echo
+            sender, text = split_chat_message(data.message)
+            if self.mention.search(text):
+                self._queue_text(f'p:{sender}', 'public', sender, text)
+        elif etype == 'being_remove':
+            # reason 1 means the being died; stand back up if it was us.
+            if (data.reason == 1 and client and
+                    data.block_id == client.account_id):
+                log.info('We died; respawning')
+                client.respawn()
+
+    # ------------------------------------------------------------------
+    # LLM dispatch (game thread) and worker (its own thread)
+    # ------------------------------------------------------------------
+
+    def _dispatch_pending(self) -> None:
+        """Move debounced pending messages into the LLM job queue."""
+        now = time.monotonic()
+        debounce = self.cfg['debounce_seconds']
+        max_wait = self.cfg['max_queue_seconds']
+        for key, p in list(self.pending.items()):
+            if now - p.first_seen > max_wait:
+                log.info('Dropping stale message from %s (queued %.0fs)',
+                         p.sender, now - p.first_seen)
+                del self.pending[key]
+                continue
+            if now - p.first_seen < debounce:
+                continue
+            if not self.rate.allow(p.sender):
+                continue
+            del self.pending[key]
+            self.rate.consume(p.sender)
+            history = self.histories.get(key, [])
+            user_text = '\n'.join(p.texts)
+            messages = build_messages(
+                self.system_prompt, history, p.sender, p.texts)
+            log.info('Asking LLM for %s reply to %s', p.channel, p.sender)
+            self._jobs.put(LlmJob(key=key, channel=p.channel,
+                                  sender=p.sender, user_text=user_text,
+                                  messages=messages))
+
+    def _llm_worker(self) -> None:
+        """Serial worker: one HTTP request at a time off the game thread."""
+        while not self._worker_stop.is_set():
+            try:
+                job = self._jobs.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            reply = ''
+            try:
+                reply = self.llm.complete(job.messages)
+            except LlmError as e:
+                log.warning('LLM error for %s: %s', job.sender, e)
+            except Exception as e:
+                log.error('Unexpected LLM error: %s', e, exc_info=True)
+            self._results.put(LlmResult(
+                key=job.key, channel=job.channel, sender=job.sender,
+                user_text=job.user_text, reply=reply))
+
+    def _drain_results(self) -> None:
+        """Send finished replies and update conversation history."""
+        client = self.client
+        if client is None or client.map_conn is None:
+            return
+        while True:
+            try:
+                res = self._results.get_nowait()
+            except queue.Empty:
+                break
+            if not res.reply:
+                continue
+            reply = clean_reply(res.reply, self.cfg['max_reply_chars'],
+                                char_name=self.char_name)
+            if not reply:
+                continue
+            if self.password and self.password in reply:
+                log.warning('Blocked reply leaking credentials')
+                continue
+            try:
+                if res.channel == 'whisper':
+                    client.whisper(res.sender, reply)
+                else:
+                    if self.cfg['address_in_public']:
+                        client.say(f'{res.sender}: {reply}')
+                    else:
+                        client.say(reply)
+            except (ConnectionError, OSError) as e:
+                log.error('Failed to send reply: %s', e)
+                continue
+            log.info('Replied to %s via %s: %s',
+                     res.sender, res.channel, reply)
+            history = self.histories.setdefault(res.key, [])
+            history.append({'role': 'user', 'content':
+                            f'{res.sender}: {res.user_text}'})
+            history.append({'role': 'assistant', 'content': reply})
+            self.histories[res.key] = trim_history(
+                history, self.cfg['history_length'])
+
+    # ------------------------------------------------------------------
+    # Ambient wandering (game thread)
+    # ------------------------------------------------------------------
+
+    def _schedule_wander(self) -> None:
+        self.next_wander_at = time.monotonic() + random.uniform(
+            self.cfg['wander_min_interval'],
+            self.cfg['wander_max_interval'])
+
+    def _maybe_wander(self) -> None:
+        """Take a short random walk near the login position."""
+        if not self.cfg['wander'] or self.home is None:
+            return
+        client = self.client
+        if time.monotonic() < self.next_wander_at:
+            return
+        self._schedule_wander()
+        if client._path_goal is not None or client._walk_dest is not None:
+            return  # already moving
+
+        from tmw_mcp.maps import load_collision
+        hx, hy = self.home
+        radius = self.cfg['wander_radius']
+        cmap = load_collision(client.player.map_name)
+        for _ in range(8):
+            tx = hx + random.randint(-radius, radius)
+            ty = hy + random.randint(-radius, radius)
+            if tx == client.player.x and ty == client.player.y:
+                continue
+            if cmap is not None and (cmap.is_warp(tx, ty) or
+                                     not cmap.is_walkable(tx, ty)):
+                continue
+            log.info('Wandering from (%d,%d) to (%d,%d)',
+                     client.player.x, client.player.y, tx, ty)
+            client.walk_path(tx, ty)
+            return
+
+    # ------------------------------------------------------------------
+    # Main loop
+    # ------------------------------------------------------------------
+
+    def _connect(self, creds: dict) -> bool:
+        """(Re)connect and run the full login. Returns True on success."""
+        self.client = GameClient(creds['server'], creds['port'])
+        ok = self.client.full_login(
+            creds['username'], creds['password'],
+            self.char_name, world=creds.get('world', ''))
+        if ok:
+            self.home = (self.client.player.x, self.client.player.y)
+            self.histories.clear()
+            self._schedule_wander()
+            log.info('Logged in as %s on %s (%d,%d)',
+                     self.client.player.char_name,
+                     self.client.player.map_name,
+                     self.client.player.x, self.client.player.y)
+        return ok
+
+    def run(self, creds: dict) -> None:
+        """Run forever, reconnecting with backoff after drops."""
+        self._worker.start()
+        delay = self.cfg['reconnect_delay']
+        while True:
+            if not self._connect(creds):
+                log.warning('Login failed, retrying in %.0fs', delay)
+                time.sleep(delay)
+                delay = min(delay * 2, self.cfg['reconnect_max_delay'])
+                continue
+            delay = self.cfg['reconnect_delay']
+            try:
+                self._game_loop()
+            except (ConnectionError, OSError) as e:
+                log.warning('Connection lost: %s', e)
+            finally:
+                try:
+                    self.client.disconnect()
+                except Exception:
+                    pass
+            log.info('Reconnecting in %.0fs', delay)
+            time.sleep(delay)
+            delay = min(delay * 2, self.cfg['reconnect_max_delay'])
+
+    def _game_loop(self) -> None:
+        client = self.client
+        while True:
+            for event in client.process_packets(timeout=0.2):
+                try:
+                    self.handle_event(event[0], event[1])
+                except Exception as e:
+                    log.error('Event handler error: %s', e, exc_info=True)
+
+            self._dispatch_pending()
+            self._drain_results()
+            self._maybe_wander()
+            client._advance_path()
+            client.send_ping()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description='LLM-backed NPC bot for The Mana World')
+    parser.add_argument('--config', default=None,
+                        help='Path to npc-config.json '
+                             '(or set TMW_NPC_CONFIG)')
+    parser.add_argument('--verbose', '-v', action='store_true')
+    args = parser.parse_args()
+
+    level = logging.DEBUG if args.verbose else logging.INFO
+    logging.basicConfig(
+        level=level,
+        format='%(asctime)s %(levelname)s %(name)s: %(message)s',
+        datefmt='%H:%M:%S')
+
+    try:
+        cfg = load_config(args.config)
+    except ValueError as e:
+        log.error('%s', e)
+        return 1
+
+    creds = load_credentials(cfg['credentials_file'])
+    if not cfg.get('char_name'):
+        cfg['char_name'] = creds.get('char_name', '')
+    if not cfg['char_name']:
+        log.error('No character name: set char_name in the config, '
+                  'TMW_NPC_CHAR_NAME, or char_name in %s',
+                  cfg['credentials_file'])
+        return 1
+    if not creds.get('username') or not creds.get('password'):
+        log.error('No credentials: set TMW_USERNAME/TMW_PASSWORD or '
+                  'provide %s', cfg['credentials_file'])
+        return 1
+
+    try:
+        bot = NpcBot(cfg)
+    except ValueError as e:
+        log.error('%s', e)
+        return 1
+
+    try:
+        bot.run(creds)
+    except KeyboardInterrupt:
+        log.info('Interrupted')
+    finally:
+        bot._worker_stop.set()
+        if bot.client is not None:
+            bot.client.quit_cleanly()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

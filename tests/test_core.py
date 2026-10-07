@@ -1,0 +1,170 @@
+"""Unit tests for the network-free parts of tmw_npc."""
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from tmw_npc.chatlogic import (
+    build_mention_pattern,
+    build_messages,
+    build_system_prompt,
+    clean_reply,
+    split_chat_message,
+    trim_history,
+)
+from tmw_npc.config import DEFAULTS, load_config
+from tmw_npc.ratelimit import RateLimiter
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds
+
+
+class RateLimiterTest(unittest.TestCase):
+    def test_initially_allowed(self):
+        rl = RateLimiter(min_interval=5, sender_cooldown=60,
+                         clock=FakeClock())
+        self.assertTrue(rl.allow('alice'))
+
+    def test_global_interval(self):
+        clock = FakeClock()
+        rl = RateLimiter(min_interval=5, sender_cooldown=60, clock=clock)
+        rl.consume('alice')
+        self.assertFalse(rl.allow('bob'))      # global gate
+        clock.advance(5)
+        self.assertTrue(rl.allow('bob'))
+
+    def test_sender_cooldown(self):
+        clock = FakeClock()
+        rl = RateLimiter(min_interval=1, sender_cooldown=60, clock=clock)
+        rl.consume('alice')
+        clock.advance(10)
+        self.assertFalse(rl.allow('alice'))    # sender gate
+        self.assertTrue(rl.allow('bob'))       # others unaffected
+        clock.advance(51)
+        self.assertTrue(rl.allow('alice'))
+
+    def test_retry_after(self):
+        clock = FakeClock()
+        rl = RateLimiter(min_interval=5, sender_cooldown=60, clock=clock)
+        rl.consume('alice')
+        clock.advance(2)
+        self.assertAlmostEqual(rl.retry_after('alice'), 58.0)
+        self.assertAlmostEqual(rl.retry_after('bob'), 3.0)
+        self.assertAlmostEqual(rl.retry_after(), 3.0)
+
+
+class ChatLogicTest(unittest.TestCase):
+    def test_split_chat_message(self):
+        self.assertEqual(split_chat_message('Alice : hello there'),
+                         ('Alice', 'hello there'))
+        self.assertEqual(split_chat_message('Alice : a : b'),
+                         ('Alice', 'a : b'))
+        self.assertEqual(split_chat_message('no sender here'),
+                         ('', 'no sender here'))
+        self.assertEqual(split_chat_message('Server : reboot soon'),
+                         ('Server', 'reboot soon'))
+
+    def test_mention_pattern(self):
+        pat = build_mention_pattern('Nadya')
+        self.assertTrue(pat.search('hey Nadya, how are you?'))
+        self.assertTrue(pat.search('NADYA!'))
+        self.assertFalse(pat.search('hey Nadyax'))
+        self.assertFalse(pat.search('unrelated'))
+
+    def test_system_prompt_placeholder(self):
+        out = build_system_prompt('You are {name}. Be nice.', 'Nadya')
+        self.assertEqual(out, 'You are Nadya. Be nice.')
+
+    def test_system_prompt_without_placeholder(self):
+        out = build_system_prompt('Be nice.', 'Nadya')
+        self.assertIn('Be nice.', out)
+        self.assertIn('Nadya', out)
+
+    def test_clean_reply(self):
+        self.assertEqual(clean_reply('  hi there  ', 200), 'hi there')
+        self.assertEqual(clean_reply('Nadya: hi there', 200, 'Nadya'),
+                         'hi there')
+        self.assertEqual(clean_reply('line one\nline two', 200),
+                         'line one line two')
+        self.assertEqual(clean_reply('"quoted reply"', 200),
+                         'quoted reply')
+        self.assertEqual(len(clean_reply('x' * 500, 200)), 200)
+        self.assertEqual(clean_reply('   ', 200), '')
+
+    def test_trim_history(self):
+        hist = [{'role': 'user', 'content': str(i)} for i in range(10)]
+        self.assertEqual(len(trim_history(hist, 8)), 8)
+        self.assertEqual(trim_history(hist, 8)[0]['content'], '2')
+        self.assertEqual(trim_history(hist, 0), [])
+
+    def test_build_messages(self):
+        msgs = build_messages('SYS', [{'role': 'user', 'content': 'old'}],
+                              'Alice', ['hi', 'there'])
+        self.assertEqual(msgs[0], {'role': 'system', 'content': 'SYS'})
+        self.assertEqual(msgs[1]['content'], 'old')
+        self.assertEqual(msgs[-1],
+                         {'role': 'user', 'content': 'Alice: hi\nthere'})
+
+
+class ConfigTest(unittest.TestCase):
+    def test_defaults_without_path(self):
+        old = os.environ.pop('TMW_NPC_CONFIG', None)
+        cwd = os.getcwd()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                os.chdir(d)
+                cfg = load_config()
+        finally:
+            os.chdir(cwd)
+            if old is not None:
+                os.environ['TMW_NPC_CONFIG'] = old
+        self.assertEqual(cfg['llm_model'], DEFAULTS['llm_model'])
+        self.assertTrue(cfg['reply_to_whispers'])
+
+    def test_file_overrides(self):
+        with tempfile.NamedTemporaryFile(
+                'w', suffix='.json', delete=False) as f:
+            json.dump({'llm_model': 'other/model',
+                       'sender_cooldown': 10}, f)
+            path = f.name
+        try:
+            cfg = load_config(path)
+        finally:
+            os.unlink(path)
+        self.assertEqual(cfg['llm_model'], 'other/model')
+        self.assertEqual(cfg['sender_cooldown'], 10)
+        self.assertEqual(cfg['llm_endpoint'], DEFAULTS['llm_endpoint'])
+
+    def test_missing_file_raises(self):
+        with self.assertRaises(ValueError):
+            load_config('/nonexistent/npc-config.json')
+
+    def test_env_override(self):
+        os.environ['TMW_NPC_LLM_MODEL'] = 'env/model'
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                cwd = os.getcwd()
+                os.chdir(d)
+                try:
+                    cfg = load_config()
+                finally:
+                    os.chdir(cwd)
+        finally:
+            del os.environ['TMW_NPC_LLM_MODEL']
+        self.assertEqual(cfg['llm_model'], 'env/model')
+
+
+if __name__ == '__main__':
+    unittest.main()
