@@ -318,6 +318,19 @@ class HandleResultTest(unittest.TestCase):
                          {'role': 'tool', 'tool_call_id': 'c1',
                           'content': 'Error: empty message'})
 
+    def test_failed_calls_with_content_do_not_retry(self):
+        # A turn that can speak through content is not silent; a
+        # follow-up would send a second line.
+        bot = self._bot()
+        res = self._text_result(
+            reply='hi there',
+            tool_calls=[ToolCall(id='c1', name='say', arguments={})])
+        with self.assertLogs('tmw_npc', 'WARNING'):
+            bot._handle_result(res)
+        self.assertTrue(bot._jobs.empty())
+        self.assertEqual(bot.client.calls,
+                         [('whisper', 'Alice', 'hi there')])
+
 
 class MemoryTest(unittest.TestCase):
     def setUp(self):
