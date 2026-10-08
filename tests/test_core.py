@@ -152,6 +152,15 @@ class ChatLogicTest(unittest.TestCase):
         self.assertIn('NOTHING', msgs[-1]['content'])
 
 
+class CleanReplyTest(unittest.TestCase):
+    def test_strips_asterisk_actions(self):
+        self.assertEqual(
+            clean_reply('Sure! *sits down* Thanks.', 200), 'Sure! Thanks.')
+
+    def test_keeps_plain_text(self):
+        self.assertEqual(clean_reply('hi * there', 200), 'hi * there')
+
+
 class PseudoActionsTest(unittest.TestCase):
     def test_strips_call_and_verb(self):
         self.assertEqual(

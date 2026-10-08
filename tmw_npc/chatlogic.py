@@ -84,6 +84,9 @@ def clean_reply(text: str, max_chars: int,
                           text, flags=re.IGNORECASE)
         if prefix:
             text = text[prefix.end():]
+    # Asterisk actions (*sits down*) claim things that did not happen;
+    # real actions go through tools.
+    text = re.sub(r'\*[^*\n]*\*', '', text)
     text = ' '.join(text.split())
     if len(text) > max_chars:
         text = text[:max_chars].rstrip()
