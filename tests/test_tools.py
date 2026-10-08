@@ -221,6 +221,7 @@ class HandleResultTest(unittest.TestCase):
             'history_length': 8,
             'address_in_public': True,
             'afterthought_delay': 20.0,
+            'reply_retries': 1,
         }
         bot.char_name = 'Npc'
         bot.memory = None
@@ -230,7 +231,19 @@ class HandleResultTest(unittest.TestCase):
         bot.histories = {}
         bot._afterthoughts = {}
         bot._jobs = queue.Queue()
+        bot._slow_jobs = queue.Queue()
         return bot
+
+    def _text_result(self, reply='emote(speech) say Born in 1981.',
+                     **kw):
+        base = dict(
+            key='w:Alice', channel='whisper', sender='Alice',
+            user_text='when was I born?', reply=reply,
+            message={'role': 'assistant', 'content': reply},
+            messages=[{'role': 'user', 'content': 'Alice: born?'}],
+        )
+        base.update(kw)
+        return LlmResult(**base)
 
     def test_every_call_gets_a_tool_message(self):
         bot = self._bot()
@@ -268,6 +281,36 @@ class HandleResultTest(unittest.TestCase):
              'content': 'Error: skipped, too many tool calls in one '
                         'turn'},
         ])
+
+    def test_pseudo_tool_text_is_retried_once(self):
+        bot = self._bot()
+        with self.assertLogs('tmw_npc', 'WARNING'):
+            bot._handle_result(self._text_result())
+        job = bot._jobs.get_nowait()
+        self.assertEqual(job.retries, 1)
+        self.assertEqual(bot.client.calls, [])
+        self.assertEqual(bot.histories, {})
+
+    def test_pseudo_tool_text_speaks_tail_after_retry(self):
+        bot = self._bot()
+        res = self._text_result(retries=1)
+        bot._handle_result(res)
+        self.assertEqual(bot.client.calls,
+                         [('whisper', 'Alice', 'Born in 1981.')])
+        self.assertTrue(bot._jobs.empty())
+        self.assertEqual(bot.histories['w:Alice'][-1],
+                         {'role': 'assistant',
+                          'content': 'Born in 1981.'})
+
+    def test_all_failed_calls_log_raw_message(self):
+        bot = self._bot()
+        res = self._text_result(
+            reply='',
+            tool_calls=[ToolCall(id='c1', name='say', arguments={})])
+        with self.assertLogs('tmw_npc', 'WARNING') as cm:
+            bot._handle_result(res)
+        self.assertTrue(any('raw assistant' in line.lower()
+                            for line in cm.output))
 
 
 class MemoryTest(unittest.TestCase):

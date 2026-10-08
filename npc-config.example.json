@@ -14,6 +14,7 @@
     "walk_clamp_radius": 30,
     "max_tool_calls": 6,
     "tool_rounds": 1,
+    "reply_retries": 1,
     "memory_file": "npc-memory.json",
     "memory_max_facts": 24,
     "system_prompt_file": "",

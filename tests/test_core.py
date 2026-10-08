@@ -15,6 +15,7 @@ from tmw_npc.chatlogic import (
     build_system_prompt,
     clean_reply,
     split_chat_message,
+    strip_pseudo_actions,
     trim_history,
 )
 from tmw_npc.config import DEFAULTS, load_config
@@ -149,6 +150,24 @@ class ChatLogicTest(unittest.TestCase):
         self.assertEqual(msgs[1]['content'], 'old')
         self.assertEqual(msgs[-1]['role'], 'user')
         self.assertIn('NOTHING', msgs[-1]['content'])
+
+
+class PseudoActionsTest(unittest.TestCase):
+    def test_strips_call_and_verb(self):
+        self.assertEqual(
+            strip_pseudo_actions('emote(speech) say You were born.'),
+            'You were born.')
+
+    def test_strips_multiple_calls(self):
+        self.assertEqual(strip_pseudo_actions('sit() emote(happy) hi'),
+                         'hi')
+
+    def test_normal_text_untouched(self):
+        self.assertIsNone(strip_pseudo_actions('hello there'))
+        self.assertIsNone(strip_pseudo_actions('say, that is nice'))
+
+    def test_call_only_leaves_empty(self):
+        self.assertEqual(strip_pseudo_actions('emote(happy)'), '')
 
 
 class ConfigTest(unittest.TestCase):

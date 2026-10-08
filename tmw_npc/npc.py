@@ -30,6 +30,7 @@ from .chatlogic import (
     build_system_prompt,
     clean_reply,
     split_chat_message,
+    strip_pseudo_actions,
     trim_history,
 )
 from .config import load_config, llm_token, resolve_system_prompt
@@ -74,6 +75,7 @@ class LlmJob:
     kind: str = 'reply'  # 'reply' (fast) or 'afterthought' (thinking)
     tools: list | None = None
     rounds: int = 0     # observation-tool follow-ups so far
+    retries: int = 0    # re-asks after a garbled text reply
 
 
 @dataclass
@@ -90,6 +92,7 @@ class LlmResult:
     messages: list = field(default_factory=list)  # job context
     tools: list | None = None
     rounds: int = 0
+    retries: int = 0
 
 
 class NpcBot:
@@ -255,7 +258,8 @@ class NpcBot:
             key=job.key, channel=job.channel, sender=job.sender,
             user_text=job.user_text, reply=comp.content, kind=job.kind,
             tool_calls=comp.tool_calls, message=comp.message,
-            messages=job.messages, tools=job.tools, rounds=job.rounds)
+            messages=job.messages, tools=job.tools, rounds=job.rounds,
+            retries=job.retries)
 
     def _llm_worker(self) -> None:
         """Serial worker: one HTTP request at a time off the game thread."""
@@ -382,9 +386,35 @@ class NpcBot:
                     kind=res.kind, tools=res.tools,
                     rounds=res.rounds + 1))
 
+            if results and all(r.startswith(('Error', 'BLOCKED'))
+                               for r in results.values()):
+                log.warning('All tool calls failed; raw assistant '
+                            'message: %r', res.message)
+
         if not spoken:
             reply = clean_reply(res.reply, self.cfg['max_reply_chars'],
                                 char_name=self.char_name)
+            # Models occasionally write intended actions as text
+            # ('emote(happy) say hi') instead of real tool calls.
+            # Re-ask once; if it fails again, speak the stripped tail.
+            tail = strip_pseudo_actions(res.reply)
+            if tail is not None:
+                if res.retries < self.cfg['reply_retries']:
+                    log.warning('Pseudo tool calls in %s reply, '
+                                'retrying. Raw message: %r',
+                                res.kind, res.message)
+                    job = LlmJob(key=res.key, channel=res.channel,
+                                 sender=res.sender,
+                                 user_text=res.user_text,
+                                 messages=res.messages, kind=res.kind,
+                                 tools=res.tools, rounds=res.rounds,
+                                 retries=res.retries + 1)
+                    q = (self._slow_jobs if res.kind == 'afterthought'
+                         else self._jobs)
+                    q.put(job)
+                    return
+                reply = clean_reply(tail, self.cfg['max_reply_chars'],
+                                    char_name=self.char_name)
             if reply and res.kind == 'afterthought':
                 if reply.lstrip('*.\'" ').upper().startswith('NOTHING'):
                     log.info('Afterthought for %s: nothing to add',
@@ -406,7 +436,7 @@ class NpcBot:
                  ' (afterthought)' if res.kind == 'afterthought'
                  else '', summary)
         history = self.histories.setdefault(res.key, [])
-        if res.kind == 'reply' and res.rounds == 0:
+        if res.kind == 'reply' and res.rounds == 0 and res.retries == 0:
             history.append({'role': 'user', 'content':
                             f'{res.sender}: {res.user_text}'})
         if summary:

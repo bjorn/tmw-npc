@@ -90,6 +90,32 @@ def clean_reply(text: str, max_chars: int,
     return text
 
 
+# Leading pseudo-tool syntax a model sometimes writes into the reply
+# text instead of emitting real tool calls, e.g.
+# 'emote(speech) say You were born in 1981.'
+_PSEUDO_CALL = re.compile(r'[A-Za-z_]\w*\s*\([^)]*\)')
+_PSEUDO_VERB = re.compile(r'(?:say|whisper)[:\s]', re.IGNORECASE)
+
+
+def strip_pseudo_actions(text: str) -> str | None:
+    """Strip a leading run of pseudo tool syntax from ``text``.
+
+    Returns the remainder (possibly empty) when the text starts with
+    ``name(...)`` call syntax, or ``None`` when it does not, so callers
+    can tell a genuine text reply apart from a botched tool turn.
+    """
+    rest = text.strip()
+    if not _PSEUDO_CALL.match(rest):
+        return None
+    while (m := _PSEUDO_CALL.match(rest)) is not None:
+        rest = rest[m.end():].lstrip()
+    # A bare speech verb left behind: 'emote(x) say hello'.
+    m = _PSEUDO_VERB.match(rest)
+    if m:
+        rest = rest[m.end():].lstrip()
+    return rest
+
+
 def trim_history(history: list[dict], max_messages: int) -> list[dict]:
     """Bound a conversation history to the last ``max_messages`` entries."""
     if max_messages <= 0:

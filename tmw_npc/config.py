@@ -81,6 +81,7 @@ DEFAULTS: dict = {
     'walk_clamp_radius': 30.0,  # walk targets stay this close (tiles)
     'max_tool_calls': 6,        # tool calls executed per completion
     'tool_rounds': 1,         # follow-up calls for query tool results
+    'reply_retries': 1,       # re-ask the model when a reply is garbled
 
     # Long-term memory: the remember tool writes facts here, and they
     # are injected into the prompt of later conversations.
@@ -110,6 +111,7 @@ ENV_OVERRIDES: list[tuple[str, str, object]] = [
     ('TMW_NPC_MIN_REPLY_INTERVAL', 'min_reply_interval', float),
     ('TMW_NPC_SENDER_COOLDOWN', 'sender_cooldown', float),
     ('TMW_NPC_WHISPER_COOLDOWN', 'whisper_cooldown', float),
+    ('TMW_NPC_REPLY_RETRIES', 'reply_retries', int),
 ]
 
 
