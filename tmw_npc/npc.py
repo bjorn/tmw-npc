@@ -409,14 +409,15 @@ class NpcBot:
             if all_failed:
                 log.warning('All tool calls failed; raw assistant '
                             'message: %r', res.message)
-            # Query results and silent turns where every call failed
-            # go back to the model for one more turn, so it sees the
-            # results or its errors and can react. A turn with content
-            # is not silent: the text path below will speak it.
+            # Query results and silent reply turns go back to the
+            # model for one more turn: silent means no speech and no
+            # content at all, whether the calls errored or worked (a
+            # lone sit call answers nothing). A turn with content is
+            # not silent: the text path below will speak it.
             # The API wants a tool message for every call in the
             # assistant message, so all results are included.
             silent = not spoken and not res.reply.strip()
-            if ((saw_query or (all_failed and silent))
+            if ((saw_query or (silent and res.kind == 'reply'))
                     and res.message
                     and res.rounds < self.cfg['tool_rounds']):
                 feedback = [{'role': 'tool', 'tool_call_id': tid,

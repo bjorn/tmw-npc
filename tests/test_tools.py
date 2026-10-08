@@ -390,6 +390,21 @@ class HandleResultTest(unittest.TestCase):
         self.assertIn('Bat Wing x2 (#501)', ctx)
         self.assertIn('[3] Bat Wing x1 (worn)', ctx)
 
+    def test_silent_action_turn_gets_followup(self):
+        # A lone sit call leaves the question unanswered; the results
+        # go back so the model can still say something.
+        bot = self._bot()
+        res = self._text_result(
+            reply='',
+            tool_calls=[ToolCall(id='c1', name='sit', arguments={})])
+        bot._handle_result(res)
+        job = bot._jobs.get_nowait()
+        self.assertEqual(job.rounds, 1)
+        self.assertEqual(job.messages[-1],
+                         {'role': 'tool', 'tool_call_id': 'c1',
+                          'content': 'Sitting down'})
+        self.assertEqual(bot.client.calls, [('sit',)])
+
     def test_failed_calls_with_content_do_not_retry(self):
         # A turn that can speak through content is not silent; a
         # follow-up would send a second line.
