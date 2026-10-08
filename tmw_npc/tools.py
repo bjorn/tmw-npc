@@ -76,8 +76,9 @@ TOOL_USAGE_NOTE = (
     'happen through tools: to sit, stand, walk, pick something up or '
     'show an emote, call that tool; writing *sits* or emote(happy) in '
     'your reply does nothing. You can call several tools in one turn. '
-    'Always pass every required argument; a call with missing '
-    'arguments does nothing.')
+    'If you are asked to act AND answer, do both: call the action '
+    'tools and still reply out loud with say. Always pass every '
+    'required argument; a call with missing arguments does nothing.')
 
 TOOL_MEMORY_NOTE = (
     'Use the remember tool to store facts worth keeping about people '
