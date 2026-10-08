@@ -104,6 +104,12 @@ _PSEUDO_RE = re.compile(
     r'\b(' + '|'.join(_SALVAGE_VERBS) + r')\s*(?:\(([^)]*)\)|:\s*)',
     re.IGNORECASE)
 _BARE_SAY = re.compile(r'(say|whisper)\s+', re.IGNORECASE)
+# A bare verb at the very start ('sit Fine, ...', 'say hello'): no
+# colon, no parens. No-arg verbs command + trailing speech; the rest
+# take the remainder as their argument.
+_LEAD_BARE = re.compile(
+    r'(' + '|'.join(_SALVAGE_VERBS) + r')\s+', re.IGNORECASE)
+_NOARG_VERBS = {'sit', 'stand', 'face', 'respawn', 'party_reply'}
 _TOOLCALL_RE = re.compile(
     r'<tool_call>(.*?)</tool_call>|<tool_call>(.*)', re.DOTALL)
 _FUNC_RE = re.compile(r'function\s*=\s*([A-Za-z_]\w*)')
@@ -131,6 +137,11 @@ def parse_pseudo_actions(text: str) -> list | None:
         payload = ('args', m.group(2)) if m.group(2) is not None \
             else ('colon',)
         spans.append((m.start(), m.end(), m.group(1).lower(), payload))
+    m0 = _LEAD_BARE.match(text)
+    if m0:
+        verb = m0.group(1).lower()
+        payload = ('bare',) if verb in _NOARG_VERBS else ('colon',)
+        spans.append((0, m0.end(), verb, payload))
     spans.sort(key=lambda s: s[0])
     if not spans:
         return None
@@ -161,6 +172,9 @@ def parse_pseudo_actions(text: str) -> list | None:
             pos = end
         elif payload[0] == 'args':       # verb(args)
             kwargs = salvage_args(verb, payload[1].strip())
+            pos = end
+        elif payload[0] == 'bare':       # leading 'sit <speech>'
+            kwargs = {}
             pos = end
         else:                            # verb: rest up to next span
             nxt = next((s[0] for s in spans[i + 1:] if s[0] >= end),

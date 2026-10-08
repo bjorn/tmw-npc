@@ -195,6 +195,14 @@ class PseudoActionsTest(unittest.TestCase):
                 '</tool_call>'),
             [])
 
+    def test_parses_leading_bare_verb(self):
+        self.assertEqual(
+            parse_pseudo_actions("sit Fine, I'll sit."),
+            [('sit', {}), ('text', "Fine, I'll sit.")])
+        self.assertEqual(
+            parse_pseudo_actions('say hello there'),
+            [('say', {'message': 'hello there'})])
+
     def test_normal_text_untouched(self):
         self.assertIsNone(parse_pseudo_actions('hello there'))
         self.assertIsNone(parse_pseudo_actions('say, that is nice'))
