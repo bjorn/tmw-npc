@@ -442,8 +442,11 @@ class NpcBot:
         if res.kind == 'reply' and res.rounds == 0 and res.retries == 0:
             history.append({'role': 'user', 'content':
                             f'{res.sender}: {res.user_text}'})
-        if summary:
-            history.append({'role': 'assistant', 'content': summary})
+        # Only actual speech enters the history: '[say]'-style action
+        # markers get imitated by the model on later turns.
+        if spoken:
+            history.append({'role': 'assistant',
+                            'content': ' '.join(spoken)})
         self.histories[res.key] = trim_history(
             history, self.cfg['history_length'])
         if res.kind == 'reply' and self.llm_slow is not None:

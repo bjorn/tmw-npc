@@ -71,7 +71,8 @@ TOOL_USAGE_NOTE = (
     'You act in the game world by calling tools. Speak with the say '
     'tool; it delivers your line to the person you are talking to, '
     'so never prefix their name yourself. Use emote for expressions. '
-    'You can call several tools in one turn.')
+    'You can call several tools in one turn. Always pass every '
+    'required argument; a call with missing arguments does nothing.')
 
 TOOL_MEMORY_NOTE = (
     'Use the remember tool to store facts worth keeping about people '
