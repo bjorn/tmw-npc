@@ -94,8 +94,9 @@ def clean_reply(text: str, max_chars: int,
 
 
 # Pseudo-tool syntax a model sometimes writes into reply text instead
-# of emitting real tool calls: 'emote(happy) say hi', 'emote: happy',
-# 'pickup: Bat Wing #3'. Only safe effect verbs are recognized.
+# of emitting real tool calls: 'emote(happy)', 'emote: happy',
+# 'pickup: Bat Wing #3', or raw '<tool_call>' markup. Only safe
+# effect verbs are recognized.
 _SALVAGE_VERBS = ('say', 'whisper', 'emote', 'sit', 'stand', 'face',
                   'walk', 'pickup', 'respawn', 'party_reply',
                   'remember')
@@ -103,46 +104,71 @@ _PSEUDO_RE = re.compile(
     r'\b(' + '|'.join(_SALVAGE_VERBS) + r')\s*(?:\(([^)]*)\)|:\s*)',
     re.IGNORECASE)
 _BARE_SAY = re.compile(r'(say|whisper)\s+', re.IGNORECASE)
+_TOOLCALL_RE = re.compile(
+    r'<tool_call>(.*?)</tool_call>|<tool_call>(.*)', re.DOTALL)
+_FUNC_RE = re.compile(r'function\s*=\s*([A-Za-z_]\w*)')
+_PARAM_RE = re.compile(
+    r'parameter\s*=\s*([A-Za-z_]\w*)\s*>(.*?)</parameter>', re.DOTALL)
 
 
 def parse_pseudo_actions(text: str) -> list | None:
     """Split reply text containing pseudo tool syntax into segments.
 
-    Returns a list of (verb, arg) and ('text', str) tuples in order,
-    or ``None`` when the text contains no pseudo call at all.
+    Returns a list of ('text', str) and (verb, kwargs) tuples in
+    order, or ``None`` when the text contains no pseudo call at all.
+    Unparseable '<tool_call>' blobs are dropped rather than spoken.
     """
-    matches = list(_PSEUDO_RE.finditer(text))
-    if not matches:
+    spans = []  # (start, end, verb, kwargs|argmark|None)
+    for m in _TOOLCALL_RE.finditer(text):
+        body = m.group(1) if m.group(1) is not None \
+            else (m.group(2) or '')
+        fm = _FUNC_RE.search(body)
+        kwargs = ({k: v.strip() for k, v in _PARAM_RE.findall(body)}
+                  if fm else None)
+        spans.append((m.start(), m.end(),
+                      fm.group(1).lower() if fm else None, kwargs))
+    for m in _PSEUDO_RE.finditer(text):
+        payload = ('args', m.group(2)) if m.group(2) is not None \
+            else ('colon',)
+        spans.append((m.start(), m.end(), m.group(1).lower(), payload))
+    spans.sort(key=lambda s: s[0])
+    if not spans:
         return None
+
     parts = []
 
-    def add_segment(seg):
+    def add_text(s):
+        s = s.strip()
+        if not s:
+            return
         # A bare 'say ...'/'whisper ...' left between calls is speech.
-        if seg[0] == 'text' and parts:
-            m = _BARE_SAY.match(seg[1])
-            if m:
-                parts.append((m.group(1).lower(), seg[1][m.end():]))
-                return
-        parts.append(seg)
+        m = _BARE_SAY.match(s) if parts else None
+        if m:
+            parts.append((m.group(1).lower(), {'message': s[m.end():]}))
+        else:
+            parts.append(('text', s))
 
     pos = 0
-    for i, m in enumerate(matches):
-        head = text[pos:m.start()].strip()
-        if head:
-            add_segment(('text', head))
-        verb = m.group(1).lower()
-        if m.group(2) is not None:      # verb(args)
-            arg = m.group(2).strip()
-            pos = m.end()
-        else:                            # verb: rest up to next call
-            end = matches[i + 1].start() if i + 1 < len(matches) \
-                else len(text)
-            arg = text[m.end():end].strip()
+    for i, (start, end, verb, payload) in enumerate(spans):
+        if start < pos:
+            continue  # nested inside another span
+        add_text(text[pos:start])
+        if verb is None:          # unparseable <tool_call> blob
             pos = end
-        parts.append((verb, arg))
-    tail = text[pos:].strip()
-    if tail:
-        add_segment(('text', tail))
+            continue
+        if payload is None or isinstance(payload, dict):
+            kwargs = payload or {}      # <tool_call> segment
+            pos = end
+        elif payload[0] == 'args':       # verb(args)
+            kwargs = salvage_args(verb, payload[1].strip())
+            pos = end
+        else:                            # verb: rest up to next span
+            nxt = next((s[0] for s in spans[i + 1:] if s[0] >= end),
+                       len(text))
+            kwargs = salvage_args(verb, text[end:nxt].strip())
+            pos = nxt
+        parts.append((verb, kwargs))
+    add_text(text[pos:])
     return parts
 
 

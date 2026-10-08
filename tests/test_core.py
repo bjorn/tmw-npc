@@ -166,18 +166,34 @@ class PseudoActionsTest(unittest.TestCase):
     def test_parses_call_and_bare_say(self):
         self.assertEqual(
             parse_pseudo_actions('emote(speech) say You were born.'),
-            [('emote', 'speech'), ('say', 'You were born.')])
+            [('emote', {'name': 'speech'}),
+             ('say', {'message': 'You were born.'})])
 
     def test_parses_colon_calls(self):
         self.assertEqual(
             parse_pseudo_actions(
                 'emote: surprise pickup: Cotton Shorts #5'),
-            [('emote', 'surprise'), ('pickup', 'Cotton Shorts #5')])
+            [('emote', {'name': 'surprise'}),
+             ('pickup', {'item_id': 5})])
 
     def test_keeps_leading_prose(self):
         self.assertEqual(
             parse_pseudo_actions('Let me grab it. pickup: hat'),
-            [('text', 'Let me grab it.'), ('pickup', 'hat')])
+            [('text', 'Let me grab it.'), ('pickup', {'name': 'hat'})])
+
+    def test_parses_toolcall_markup(self):
+        self.assertEqual(
+            parse_pseudo_actions(
+                '<tool_call><function=say><parameter=message>'
+                'hi</parameter></function></tool_call>'),
+            [('say', {'message': 'hi'})])
+
+    def test_drops_garbled_toolcall(self):
+        self.assertEqual(
+            parse_pseudo_actions(
+                '<tool_call>sits </parameter> </function> '
+                '</tool_call>'),
+            [])
 
     def test_normal_text_untouched(self):
         self.assertIsNone(parse_pseudo_actions('hello there'))

@@ -30,7 +30,6 @@ from .chatlogic import (
     build_system_prompt,
     clean_reply,
     parse_pseudo_actions,
-    salvage_args,
     split_chat_message,
     trim_history,
 )
@@ -479,17 +478,16 @@ class NpcBot:
                                                 res.sender, line):
                                 spoken.append(line)
                     elif _TOOLS_AVAILABLE:
-                        args = salvage_args(seg, val)
                         result = run_tool(
-                            self.client, seg, args,
+                            self.client, seg, val,
                             channel=res.channel, sender=res.sender,
                             cfg=self.cfg, remember=remember)
                         log.info('Salvaged %s(%s): %s',
-                                 seg, args, result)
+                                 seg, val, result)
                         if seg == 'say' and not result.startswith(
                                 ('Error', 'BLOCKED')):
-                            spoken.append(str(args.get('message',
-                                                       '')))
+                            spoken.append(str(val.get('message',
+                                                      '')))
 
         if not spoken and not res.tool_calls:
             return
