@@ -11,6 +11,8 @@ import logging
 
 from tmw_mcp.commands import TOOL_SPECS, execute_tool_command
 
+from .chatlogic import clean_reply
+
 log = logging.getLogger(__name__)
 
 # Emote names -> ids from the client-data emotes.xml.
@@ -138,7 +140,9 @@ def run_tool(client, name: str, args: dict, *, channel: str,
         return remember(args.get('fact', ''), args.get('about', ''))
 
     if name == 'say':
-        message = str(args.get('message', '')).strip()
+        message = clean_reply(str(args.get('message', '')),
+                              cfg.get('max_reply_chars', 200),
+                              cfg.get('char_name', ''))
         if not message:
             return 'Error: empty message'
         if channel == 'whisper':
@@ -147,6 +151,10 @@ def run_tool(client, name: str, args: dict, *, channel: str,
         else:
             if cfg.get('address_in_public'):
                 message = f'{sender}: {message}'
+            # The prefix comes out of the same chat line budget.
+            max_chars = cfg.get('max_reply_chars', 200)
+            if len(message) > max_chars:
+                message = message[:max_chars].rstrip()
             args = {'message': message}
             cmd = 'say'
     elif name == 'emote':
@@ -168,6 +176,9 @@ def run_tool(client, name: str, args: dict, *, channel: str,
         # The sender is fixed by the conversation; models cannot
         # redirect whispers to someone else.
         args['target'] = sender
+        args['message'] = clean_reply(str(args.get('message', '')),
+                                      cfg.get('max_reply_chars', 200),
+                                      cfg.get('char_name', ''))
         cmd = 'whisper'
     else:
         spec = _SPECS.get(name)

@@ -100,6 +100,9 @@ class NpcBot:
         self.char_name = cfg['char_name']
         self.system_prompt = build_system_prompt(
             resolve_system_prompt(cfg), self.char_name)
+        self.system_prompt += (
+            f' Chat lines are limited to {cfg["max_reply_chars"]} '
+            'characters; anything longer is cut off mid-sentence.')
         self.memory = None
         if cfg.get('memory_file'):
             self.memory = Memory(cfg['memory_file'],

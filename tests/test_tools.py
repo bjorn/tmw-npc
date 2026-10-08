@@ -56,7 +56,8 @@ class StubClient:
         self.calls.append(('sit',))
 
 
-CFG = {'address_in_public': True, 'walk_clamp_radius': 10}
+CFG = {'address_in_public': True, 'walk_clamp_radius': 10,
+       'max_reply_chars': 50, 'char_name': 'Npc'}
 
 
 class ParseCompletionTest(unittest.TestCase):
@@ -145,6 +146,20 @@ class RunToolTest(unittest.TestCase):
         self.assertTrue(result.startswith('Whispered to Alice'))
         self.assertEqual(self.client.calls,
                          [('whisper', 'Alice', 'psst')])
+
+    def test_say_truncates_to_max_reply_chars(self):
+        long_msg = 'word ' * 30
+        run_tool(self.client, 'say', {'message': long_msg},
+                 channel='public', sender='Alice', cfg=CFG)
+        # The whole line, sender prefix included, fits max_reply_chars.
+        sent = self.client.calls[0][1]
+        self.assertLessEqual(len(sent), 50)
+
+    def test_say_strips_echoed_name_prefix(self):
+        run_tool(self.client, 'say', {'message': 'Npc: hello there'},
+                 channel='whisper', sender='Alice', cfg=CFG)
+        self.assertEqual(self.client.calls,
+                         [('whisper', 'Alice', 'hello there')])
 
     def test_emote_name_to_id(self):
         result = run_tool(self.client, 'emote', {'name': 'Happy'},
