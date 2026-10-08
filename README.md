@@ -76,10 +76,10 @@ See `npc-config.example.json` for every option. Highlights:
 - `min_reply_interval`, `sender_cooldown`: rate limits.
 - `use_tools`, `tool_allow`: when on (default), replies are OpenAI
   tool calls dispatched onto tmw-mcp commands, so the character can
-  speak, emote, sit, walk, follow and more instead of only talking.
+  speak, emote, sit, walk and more instead of only talking.
   `tool_allow` (null = the safe default set) picks which commands are
   exposed; `walk_clamp_radius` bounds how far walk targets may be.
-  Needs tmw-mcp from git or >= 0.1.4 (for `tmw_mcp.commands`).
+  Needs tmw-mcp 0.1.4 or newer (for `tmw_mcp.commands`).
 - `memory_file`, `memory_max_facts`: a JSON store the model writes to
   through a `remember` tool. Facts per player (and general notes) are
   injected back into that player's prompts, so the character

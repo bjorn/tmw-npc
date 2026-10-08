@@ -338,9 +338,14 @@ class NpcBot:
                     fact, about, default_about=res.sender)
             results: dict[str, str] = {}
             saw_query = False
-            for tc in res.tool_calls[:self.cfg['max_tool_calls']]:
+            for i, tc in enumerate(res.tool_calls):
+                if i >= self.cfg['max_tool_calls']:
+                    results[tc.id] = ('Error: skipped, too many tool '
+                                      'calls in one turn')
+                    continue
                 if not tc.arguments_ok:
                     log.warning('Bad arguments in tool call %s', tc.name)
+                    results[tc.id] = 'Error: invalid arguments'
                     continue
                 result = run_tool(self.client, tc.name, tc.arguments,
                                   channel=res.channel,

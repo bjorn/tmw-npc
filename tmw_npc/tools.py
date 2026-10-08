@@ -30,10 +30,12 @@ EMOTES = {
 
 # Commands safe for a social NPC. Excludes anything that can move items
 # or zeny (trade/drop/use/equip/buy/sell), combat, NPC dialogs, stats,
-# and 'online_list' (its packet polling would eat chat events meant for
-# the main loop).
+# 'online' (its packet polling would eat chat events meant for the
+# main loop), and 'follow' (it is driven by tmw-mcp's run_auto_behaviors
+# tick, which this loop does not run, so it would silently do nothing
+# and could drag the NPC across maps).
 DEFAULT_TOOL_ALLOW = [
-    'say', 'emote', 'sit', 'stand', 'face', 'walk', 'follow', 'pickup',
+    'say', 'emote', 'sit', 'stand', 'face', 'walk', 'pickup',
     'respawn', 'party_reply', 'state', 'inventory', 'map', 'remember',
 ]
 
@@ -155,7 +157,10 @@ def run_tool(client, name: str, args: dict, *, channel: str,
         args = {'emote_id': emote_id}
         cmd = 'emote'
     elif name == 'walk':
-        kw = {'x': int(args.get('x', 0)), 'y': int(args.get('y', 0))}
+        try:
+            kw = {'x': int(args.get('x', 0)), 'y': int(args.get('y', 0))}
+        except (ValueError, TypeError) as e:
+            return f'Error: invalid walk coordinates: {e}'
         clamp_walk(client, kw, cfg.get('walk_clamp_radius', 30))
         args = kw
         cmd = 'walk'

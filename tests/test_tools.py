@@ -2,15 +2,18 @@
 
 import json
 import os
+import queue
 import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from tmw_npc.llm import LlmError, parse_completion
+from tmw_npc.llm import LlmError, ToolCall, parse_completion
 from tmw_npc.memory import Memory
+from tmw_npc.npc import LlmResult, NpcBot
 from tmw_npc.tools import (
     DEFAULT_TOOL_ALLOW,
     EMOTES,
@@ -119,6 +122,12 @@ class BuildToolSpecsTest(unittest.TestCase):
         self.assertEqual([s['function']['name'] for s in specs],
                          ['say'])
 
+    def test_follow_not_exposed(self):
+        # follow needs tmw-mcp's auto-behavior tick, which this bot's
+        # game loop does not run.
+        self.assertNotIn('follow', [s['function']['name']
+                                    for s in build_tool_specs(None)])
+
 
 class RunToolTest(unittest.TestCase):
     def setUp(self):
@@ -154,6 +163,12 @@ class RunToolTest(unittest.TestCase):
                  channel='public', sender='A', cfg=CFG)
         self.assertEqual(self.client.calls, [('walk', 60, 40)])
 
+    def test_walk_bad_coordinates(self):
+        result = run_tool(self.client, 'walk', {'x': 'abc', 'y': 1},
+                          channel='public', sender='A', cfg=CFG)
+        self.assertTrue(result.startswith('Error'))
+        self.assertEqual(self.client.calls, [])
+
     def test_unknown_tool(self):
         result = run_tool(self.client, 'hack', {},
                           channel='public', sender='A', cfg=CFG)
@@ -177,6 +192,67 @@ class RunToolTest(unittest.TestCase):
                  channel='public', sender='Alice', cfg=CFG,
                  remember=remember)
         self.assertEqual(seen, [('likes cats', 'Alice')])
+
+
+class HandleResultTest(unittest.TestCase):
+    """_handle_result must emit one tool message per call, in order."""
+
+    def _bot(self, max_tool_calls=2):
+        bot = NpcBot.__new__(NpcBot)
+        bot.cfg = {
+            'max_tool_calls': max_tool_calls,
+            'tool_rounds': 1,
+            'max_reply_chars': 200,
+            'history_length': 8,
+            'address_in_public': True,
+            'afterthought_delay': 20.0,
+        }
+        bot.char_name = 'Npc'
+        bot.memory = None
+        bot.password = None
+        bot.client = StubClient()
+        bot.llm_slow = None
+        bot.histories = {}
+        bot._afterthoughts = {}
+        bot._jobs = queue.Queue()
+        return bot
+
+    def test_every_call_gets_a_tool_message(self):
+        bot = self._bot()
+        assistant_msg = {'role': 'assistant', 'content': '',
+                         'tool_calls': [{'id': 'c1'}, {'id': 'c2'},
+                                        {'id': 'c3'}]}
+        res = LlmResult(
+            key='w:Alice', channel='whisper', sender='Alice',
+            user_text='hi', reply='', message=assistant_msg,
+            messages=[{'role': 'user', 'content': 'Alice: hi'}],
+            tool_calls=[
+                ToolCall(id='c1', name='state', arguments={}),
+                ToolCall(id='c2', name='say', arguments={},
+                         arguments_ok=False),
+                ToolCall(id='c3', name='emote',
+                         arguments={'name': 'happy'}),
+            ])
+        with patch('tmw_npc.npc.run_tool',
+                   return_value='state text') as rt:
+            bot._handle_result(res)
+
+        # Only the first call ran; the second had bad arguments and the
+        # third exceeded max_tool_calls.
+        rt.assert_called_once()
+        job = bot._jobs.get_nowait()
+        self.assertEqual(job.rounds, 1)
+        tail = job.messages[-4:]
+        self.assertIs(tail[0], assistant_msg)
+        self.assertEqual(tail[1:], [
+            {'role': 'tool', 'tool_call_id': 'c1',
+             'content': 'state text'},
+            {'role': 'tool', 'tool_call_id': 'c2',
+             'content': 'Error: invalid arguments'},
+            {'role': 'tool', 'tool_call_id': 'c3',
+             'content': 'Error: skipped, too many tool calls in one '
+                        'turn'},
+        ])
 
 
 class MemoryTest(unittest.TestCase):
