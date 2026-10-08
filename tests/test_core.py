@@ -14,8 +14,9 @@ from tmw_npc.chatlogic import (
     build_messages,
     build_system_prompt,
     clean_reply,
+    parse_pseudo_actions,
+    salvage_args,
     split_chat_message,
-    strip_pseudo_actions,
     trim_history,
 )
 from tmw_npc.config import DEFAULTS, load_config
@@ -162,21 +163,35 @@ class CleanReplyTest(unittest.TestCase):
 
 
 class PseudoActionsTest(unittest.TestCase):
-    def test_strips_call_and_verb(self):
+    def test_parses_call_and_bare_say(self):
         self.assertEqual(
-            strip_pseudo_actions('emote(speech) say You were born.'),
-            'You were born.')
+            parse_pseudo_actions('emote(speech) say You were born.'),
+            [('emote', 'speech'), ('say', 'You were born.')])
 
-    def test_strips_multiple_calls(self):
-        self.assertEqual(strip_pseudo_actions('sit() emote(happy) hi'),
-                         'hi')
+    def test_parses_colon_calls(self):
+        self.assertEqual(
+            parse_pseudo_actions(
+                'emote: surprise pickup: Cotton Shorts #5'),
+            [('emote', 'surprise'), ('pickup', 'Cotton Shorts #5')])
+
+    def test_keeps_leading_prose(self):
+        self.assertEqual(
+            parse_pseudo_actions('Let me grab it. pickup: hat'),
+            [('text', 'Let me grab it.'), ('pickup', 'hat')])
 
     def test_normal_text_untouched(self):
-        self.assertIsNone(strip_pseudo_actions('hello there'))
-        self.assertIsNone(strip_pseudo_actions('say, that is nice'))
+        self.assertIsNone(parse_pseudo_actions('hello there'))
+        self.assertIsNone(parse_pseudo_actions('say, that is nice'))
 
-    def test_call_only_leaves_empty(self):
-        self.assertEqual(strip_pseudo_actions('emote(happy)'), '')
+    def test_salvage_args(self):
+        self.assertEqual(salvage_args('pickup', 'Cotton Shorts #5'),
+                         {'item_id': 5})
+        self.assertEqual(salvage_args('pickup', 'Bat Wing'),
+                         {'name': 'Bat Wing'})
+        self.assertEqual(salvage_args('emote', 'happy'),
+                         {'name': 'happy'})
+        self.assertEqual(salvage_args('walk', 'to 50,40'),
+                         {'x': 50, 'y': 40})
 
 
 class ConfigTest(unittest.TestCase):

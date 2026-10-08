@@ -29,8 +29,9 @@ from .chatlogic import (
     build_messages,
     build_system_prompt,
     clean_reply,
+    parse_pseudo_actions,
+    salvage_args,
     split_chat_message,
-    strip_pseudo_actions,
     trim_history,
 )
 from .config import load_config, llm_token, resolve_system_prompt
@@ -365,11 +366,11 @@ class NpcBot:
         spoken: list[str] = []
         feedback: list[dict] = []
 
+        remember = None
+        if self.memory is not None:
+            remember = lambda fact, about: self.memory.remember(
+                fact, about, default_about=res.sender)
         if res.tool_calls:
-            remember = None
-            if self.memory is not None:
-                remember = lambda fact, about: self.memory.remember(
-                    fact, about, default_about=res.sender)
             results: dict[str, str] = {}
             saw_query = False
             for i, tc in enumerate(res.tool_calls):
@@ -420,39 +421,66 @@ class NpcBot:
                     rounds=res.rounds + 1))
 
         if not spoken:
-            reply = clean_reply(res.reply, self.cfg['max_reply_chars'],
-                                char_name=self.char_name)
             # Models occasionally write intended actions as text
-            # ('emote(happy) say hi') instead of real tool calls.
-            # Re-ask once; if it fails again, speak the stripped tail.
-            tail = strip_pseudo_actions(res.reply)
-            if tail is not None:
-                if res.retries < self.cfg['reply_retries']:
-                    log.warning('Pseudo tool calls in %s reply, '
-                                'retrying. Raw message: %r',
-                                res.kind, res.message)
-                    job = LlmJob(key=res.key, channel=res.channel,
-                                 sender=res.sender,
-                                 user_text=res.user_text,
-                                 messages=res.messages, kind=res.kind,
-                                 tools=res.tools, rounds=res.rounds,
-                                 retries=res.retries + 1)
-                    q = (self._slow_jobs if res.kind == 'afterthought'
-                         else self._jobs)
-                    q.put(job)
-                    return
-                reply = clean_reply(tail, self.cfg['max_reply_chars'],
+            # ('emote: happy', 'pickup: Bat Wing #3') instead of real
+            # tool calls. Re-ask once; if it fails again, speak the
+            # prose and execute the verbs it wrote.
+            parts = parse_pseudo_actions(res.reply)
+            if (parts is not None
+                    and res.retries < self.cfg['reply_retries']):
+                log.warning('Pseudo tool calls in %s reply, '
+                            'retrying. Raw message: %r',
+                            res.kind, res.message)
+                job = LlmJob(key=res.key, channel=res.channel,
+                             sender=res.sender,
+                             user_text=res.user_text,
+                             messages=res.messages, kind=res.kind,
+                             tools=res.tools, rounds=res.rounds,
+                             retries=res.retries + 1)
+                q = (self._slow_jobs if res.kind == 'afterthought'
+                     else self._jobs)
+                q.put(job)
+                return
+            if parts is None:
+                reply = clean_reply(res.reply,
+                                    self.cfg['max_reply_chars'],
                                     char_name=self.char_name)
-            if reply and res.kind == 'afterthought':
-                if reply.lstrip('*.\'" ').upper().startswith('NOTHING'):
-                    log.info('Afterthought for %s: nothing to add',
-                             res.key)
-                    reply = ''
-            if reply:
-                if self.password and self.password in reply:
-                    log.warning('Blocked reply leaking credentials')
-                elif self._send_reply(res.channel, res.sender, reply):
-                    spoken.append(reply)
+                if reply and res.kind == 'afterthought':
+                    if reply.lstrip('*.\'" ').upper().startswith(
+                            'NOTHING'):
+                        log.info('Afterthought for %s: nothing to add',
+                                 res.key)
+                        reply = ''
+                if reply:
+                    if self.password and self.password in reply:
+                        log.warning('Blocked reply leaking credentials')
+                    elif self._send_reply(res.channel, res.sender,
+                                          reply):
+                        spoken.append(reply)
+            else:
+                for seg, val in parts:
+                    if seg == 'text':
+                        line = clean_reply(
+                            val, self.cfg['max_reply_chars'],
+                            char_name=self.char_name)
+                        if line and not (
+                                self.password
+                                and self.password in line):
+                            if self._send_reply(res.channel,
+                                                res.sender, line):
+                                spoken.append(line)
+                    elif _TOOLS_AVAILABLE:
+                        args = salvage_args(seg, val)
+                        result = run_tool(
+                            self.client, seg, args,
+                            channel=res.channel, sender=res.sender,
+                            cfg=self.cfg, remember=remember)
+                        log.info('Salvaged %s(%s): %s',
+                                 seg, args, result)
+                        if seg == 'say' and not result.startswith(
+                                ('Error', 'BLOCKED')):
+                            spoken.append(str(args.get('message',
+                                                       '')))
 
         if not spoken and not res.tool_calls:
             return

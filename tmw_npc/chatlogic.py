@@ -93,30 +93,80 @@ def clean_reply(text: str, max_chars: int,
     return text
 
 
-# Leading pseudo-tool syntax a model sometimes writes into the reply
-# text instead of emitting real tool calls, e.g.
-# 'emote(speech) say You were born in 1981.'
-_PSEUDO_CALL = re.compile(r'[A-Za-z_]\w*\s*\([^)]*\)')
-_PSEUDO_VERB = re.compile(r'(?:say|whisper)[:\s]', re.IGNORECASE)
+# Pseudo-tool syntax a model sometimes writes into reply text instead
+# of emitting real tool calls: 'emote(happy) say hi', 'emote: happy',
+# 'pickup: Bat Wing #3'. Only safe effect verbs are recognized.
+_SALVAGE_VERBS = ('say', 'whisper', 'emote', 'sit', 'stand', 'face',
+                  'walk', 'pickup', 'respawn', 'party_reply',
+                  'remember')
+_PSEUDO_RE = re.compile(
+    r'\b(' + '|'.join(_SALVAGE_VERBS) + r')\s*(?:\(([^)]*)\)|:\s*)',
+    re.IGNORECASE)
+_BARE_SAY = re.compile(r'(say|whisper)\s+', re.IGNORECASE)
 
 
-def strip_pseudo_actions(text: str) -> str | None:
-    """Strip a leading run of pseudo tool syntax from ``text``.
+def parse_pseudo_actions(text: str) -> list | None:
+    """Split reply text containing pseudo tool syntax into segments.
 
-    Returns the remainder (possibly empty) when the text starts with
-    ``name(...)`` call syntax, or ``None`` when it does not, so callers
-    can tell a genuine text reply apart from a botched tool turn.
+    Returns a list of (verb, arg) and ('text', str) tuples in order,
+    or ``None`` when the text contains no pseudo call at all.
     """
-    rest = text.strip()
-    if not _PSEUDO_CALL.match(rest):
+    matches = list(_PSEUDO_RE.finditer(text))
+    if not matches:
         return None
-    while (m := _PSEUDO_CALL.match(rest)) is not None:
-        rest = rest[m.end():].lstrip()
-    # A bare speech verb left behind: 'emote(x) say hello'.
-    m = _PSEUDO_VERB.match(rest)
-    if m:
-        rest = rest[m.end():].lstrip()
-    return rest
+    parts = []
+
+    def add_segment(seg):
+        # A bare 'say ...'/'whisper ...' left between calls is speech.
+        if seg[0] == 'text' and parts:
+            m = _BARE_SAY.match(seg[1])
+            if m:
+                parts.append((m.group(1).lower(), seg[1][m.end():]))
+                return
+        parts.append(seg)
+
+    pos = 0
+    for i, m in enumerate(matches):
+        head = text[pos:m.start()].strip()
+        if head:
+            add_segment(('text', head))
+        verb = m.group(1).lower()
+        if m.group(2) is not None:      # verb(args)
+            arg = m.group(2).strip()
+            pos = m.end()
+        else:                            # verb: rest up to next call
+            end = matches[i + 1].start() if i + 1 < len(matches) \
+                else len(text)
+            arg = text[m.end():end].strip()
+            pos = end
+        parts.append((verb, arg))
+    tail = text[pos:].strip()
+    if tail:
+        add_segment(('text', tail))
+    return parts
+
+
+def salvage_args(verb: str, arg: str) -> dict:
+    """Map a salvaged pseudo call to keyword arguments for run_tool."""
+    if verb in ('say', 'whisper'):
+        return {'message': arg}
+    if verb == 'emote':
+        return {'name': arg}
+    if verb == 'pickup':
+        m = re.search(r'#(\d+)', arg)
+        if m:
+            return {'item_id': int(m.group(1))}
+        return {'item_id': int(arg)} if arg.isdigit() \
+            else {'name': arg}
+    if verb == 'walk':
+        nums = re.findall(r'-?\d+', arg)
+        return ({'x': int(nums[0]), 'y': int(nums[1])}
+                if len(nums) >= 2 else {})
+    if verb == 'party_reply':
+        return {'accept': not re.match(r'(?i)no|reject', arg)}
+    if verb == 'remember':
+        return {'fact': arg}
+    return {}
 
 
 def trim_history(history: list[dict], max_messages: int) -> list[dict]:

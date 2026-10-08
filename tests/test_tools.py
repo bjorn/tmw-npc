@@ -327,12 +327,13 @@ class HandleResultTest(unittest.TestCase):
         self.assertEqual(bot.client.calls, [])
         self.assertEqual(bot.histories, {})
 
-    def test_pseudo_tool_text_speaks_tail_after_retry(self):
+    def test_pseudo_tool_text_salvaged_after_retry(self):
         bot = self._bot()
         res = self._text_result(retries=1)
         bot._handle_result(res)
         self.assertEqual(bot.client.calls,
-                         [('whisper', 'Alice', 'Born in 1981.')])
+                         [('emote', 12),
+                          ('whisper', 'Alice', 'Born in 1981.')])
         self.assertTrue(bot._jobs.empty())
         self.assertEqual(bot.histories['w:Alice'][-1],
                          {'role': 'assistant',
