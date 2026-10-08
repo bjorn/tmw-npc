@@ -71,6 +71,7 @@ DEFAULTS: dict = {
     'debounce_seconds': 1.5,     # gather burst messages before replying
     'max_queue_seconds': 120.0,  # drop messages queued longer than this
     'history_length': 8,         # context messages kept per sender
+    'ambient_lines': 8,          # recent public chat lines in context; 0 off
     'max_reply_chars': 200,      # TMW chat line limit is around 200
 
     # Tool use: the model acts through OpenAI-style tool calls mapped
@@ -111,6 +112,7 @@ ENV_OVERRIDES: list[tuple[str, str, object]] = [
     ('TMW_NPC_MIN_REPLY_INTERVAL', 'min_reply_interval', float),
     ('TMW_NPC_SENDER_COOLDOWN', 'sender_cooldown', float),
     ('TMW_NPC_WHISPER_COOLDOWN', 'whisper_cooldown', float),
+    ('TMW_NPC_AMBIENT_LINES', 'ambient_lines', int),
     ('TMW_NPC_REPLY_RETRIES', 'reply_retries', int),
 ]
 

@@ -17,6 +17,7 @@ import random
 import sys
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 
 from tmw_mcp.credentials import load_credentials, password_for_safety_check
@@ -152,6 +153,10 @@ class NpcBot:
         # _jobs/_slow_jobs/_results which are thread-safe queues.
         self.pending: dict[str, PendingReply] = {}
         self.histories: dict[str, list] = {}
+        # Recent public chat lines for ambient awareness, whether or
+        # not they mention us. Owned by the game thread.
+        self._ambient = (deque(maxlen=cfg['ambient_lines'])
+                         if cfg['ambient_lines'] else None)
         self._afterthoughts: dict[str, float] = {}  # key -> due time
         self._jobs: queue.Queue = queue.Queue()
         self._slow_jobs: queue.Queue = queue.Queue()
@@ -197,11 +202,15 @@ class NpcBot:
         if etype == 'whisper' and self.cfg['reply_to_whispers']:
             self._queue_text(f'w:{data.sender}', 'whisper',
                              data.sender, data.message)
-        elif etype == 'chat' and self.cfg['reply_to_mentions']:
+        elif etype == 'chat':
             if data.block_id == 0:
                 return  # our own echo
             sender, text = split_chat_message(data.message)
-            if self.mention.search(text):
+            if (self._ambient is not None
+                    and not self._sender_ignored(sender)):
+                self._ambient.append(f'{sender}: {text[:100]}')
+            if self.cfg['reply_to_mentions'] and \
+                    self.mention.search(text):
                 self._queue_text(f'p:{sender}', 'public', sender, text)
         elif etype == 'being_remove':
             # reason 1 means the being died; stand back up if it was us.
@@ -345,6 +354,9 @@ class NpcBot:
                                   + (' (worn)' if i.equipped else '')
                                   for idx, i in sorted(
                                       client.inventory.items())[:12]))
+            if self._ambient:
+                nearby.append('Recent chat: ' +
+                              ' | '.join(self._ambient))
             if nearby:
                 parts.append('\n'.join(nearby))
         if self.memory is not None:

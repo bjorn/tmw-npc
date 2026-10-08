@@ -6,11 +6,13 @@ import queue
 import sys
 import tempfile
 import unittest
+from collections import deque
 from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from tmw_npc.chatlogic import build_mention_pattern
 from tmw_npc.llm import LlmError, ToolCall, parse_completion
 from tmw_npc.memory import Memory
 from tmw_npc.npc import LlmResult, NpcBot
@@ -273,6 +275,7 @@ class HandleResultTest(unittest.TestCase):
             'max_reply_chars': 200,
             'history_length': 8,
             'address_in_public': True,
+            'reply_to_mentions': True,
             'afterthought_delay': 20.0,
             'reply_retries': 1,
         }
@@ -282,6 +285,9 @@ class HandleResultTest(unittest.TestCase):
         bot.client = StubClient()
         bot.llm_slow = None
         bot.histories = {}
+        bot._ambient = deque(maxlen=8)
+        bot.mention = build_mention_pattern('Npc')
+        bot.ignored = {'npc'}
         bot._afterthoughts = {}
         bot._jobs = queue.Queue()
         bot._slow_jobs = queue.Queue()
@@ -389,6 +395,16 @@ class HandleResultTest(unittest.TestCase):
         self.assertIn('Rill (#42)', ctx)
         self.assertIn('Bat Wing x2 (#501)', ctx)
         self.assertIn('[3] Bat Wing x1 (worn)', ctx)
+
+    def test_ambient_chat_in_context(self):
+        bot = self._bot()
+        bot.handle_event('chat', SimpleNamespace(
+            block_id=5, message='Rill- : nice weather'))
+        bot.handle_event('chat', SimpleNamespace(
+            block_id=0, message='Inferious : own echo'))
+        ctx = bot._prompt_context('Alice')
+        self.assertIn('Rill-: nice weather', ctx)
+        self.assertNotIn('own echo', ctx)
 
     def test_silent_action_turn_gets_followup(self):
         # A lone sit call leaves the question unanswered; the results
