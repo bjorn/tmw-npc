@@ -79,7 +79,9 @@ TOOL_USAGE_NOTE = (
     'walk, pick something up or show an emote, call that tool; '
     'writing *sits* or emote(happy) in your reply does nothing. You '
     'can call several tools in one turn, and still write your spoken '
-    'reply as text in the same answer. Always pass every required '
+    'reply as text in the same answer. Never announce an action in '
+    'text without calling its tool in the same turn. Always pass '
+    'every required '
     'argument; a call with missing arguments does nothing.')
 
 TOOL_MEMORY_NOTE = (
