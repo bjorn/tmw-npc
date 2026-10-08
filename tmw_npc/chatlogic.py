@@ -105,13 +105,13 @@ def build_messages(system_prompt: str, history: list[dict],
     ``texts`` are the queued lines from one sender, combined into a
     single user message prefixed with the sender name so multi-user
     conversations stay attributable. ``context`` (e.g. remembered
-    facts) becomes a second system message when non-empty.
+    facts) is folded into the system message; some endpoints reject
+    any system message that is not the first and only one.
     """
     content = f'{sender}: ' + '\n'.join(texts)
-    messages = [{'role': 'system', 'content': system_prompt}]
     if context:
-        messages.append({'role': 'system', 'content': context})
-    return messages + history + [
+        system_prompt += '\n\n' + context
+    return [{'role': 'system', 'content': system_prompt}] + history + [
         {'role': 'user', 'content': content}]
 
 
@@ -125,8 +125,7 @@ def build_afterthought_messages(system_prompt: str, history: list[dict],
     """
     instruction = (AFTERTHOUGHT_INSTRUCTION_TOOLS if use_tools
                    else AFTERTHOUGHT_INSTRUCTION)
-    messages = [{'role': 'system', 'content': system_prompt}]
     if context:
-        messages.append({'role': 'system', 'content': context})
-    return messages + history + [
+        system_prompt += '\n\n' + context
+    return [{'role': 'system', 'content': system_prompt}] + history + [
         {'role': 'user', 'content': instruction}]

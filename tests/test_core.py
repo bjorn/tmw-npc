@@ -134,6 +134,14 @@ class ChatLogicTest(unittest.TestCase):
         self.assertEqual(msgs[-1],
                          {'role': 'user', 'content': 'Alice: hi\nthere'})
 
+    def test_build_messages_context_stays_single_system(self):
+        # Some endpoints reject a system message anywhere but index 0.
+        msgs = build_messages('SYS', [], 'Alice', ['hi'],
+                              context='Things you remember')
+        self.assertEqual([m['role'] for m in msgs],
+                         ['system', 'user'])
+        self.assertIn('Things you remember', msgs[0]['content'])
+
     def test_build_afterthought_messages(self):
         msgs = build_afterthought_messages(
             'SYS', [{'role': 'user', 'content': 'old'}])
