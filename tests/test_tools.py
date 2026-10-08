@@ -39,6 +39,17 @@ class StubClient:
     def __init__(self):
         self.calls = []
         self.player = SimpleNamespace(x=50, y=50, map_name='test')
+        self.beings = {}
+        self.floor_items = {}
+
+    def nearby_beings(self, radius=20):
+        return list(self.beings.values())
+
+    def nearby_items(self, radius=20):
+        return list(self.floor_items.values())
+
+    def queue_pickup(self, item_id):
+        self.calls.append(('pickup', item_id))
 
     def say(self, message):
         self.calls.append(('say', message))
@@ -177,6 +188,31 @@ class RunToolTest(unittest.TestCase):
         run_tool(self.client, 'walk', {'x': 999, 'y': -999},
                  channel='public', sender='A', cfg=CFG)
         self.assertEqual(self.client.calls, [('walk', 60, 40)])
+
+    def test_pickup_by_name(self):
+        self.client.floor_items = {
+            1: SimpleNamespace(block_id=501, name_id=999, amount=1,
+                               x=51, y=50)}
+        with patch('tmw_npc.tools.item_name', return_value='Bat Wing'):
+            result = run_tool(self.client, 'pickup',
+                              {'name': 'bat wing'},
+                              channel='public', sender='A', cfg=CFG)
+        self.assertTrue(result.startswith('Picking up'))
+        self.assertEqual(self.client.calls, [('pickup', 501)])
+
+    def test_pickup_unknown_id(self):
+        result = run_tool(self.client, 'pickup', {'item_id': 12345},
+                          channel='public', sender='A', cfg=CFG)
+        self.assertTrue(result.startswith('Error'))
+        self.assertEqual(self.client.calls, [])
+
+    def test_pickup_known_id(self):
+        self.client.floor_items = {
+            1: SimpleNamespace(block_id=77, name_id=1, amount=1,
+                               x=51, y=50)}
+        run_tool(self.client, 'pickup', {'item_id': 77},
+                 channel='public', sender='A', cfg=CFG)
+        self.assertEqual(self.client.calls, [('pickup', 77)])
 
     def test_walk_bad_coordinates(self):
         result = run_tool(self.client, 'walk', {'x': 'abc', 'y': 1},
@@ -317,6 +353,20 @@ class HandleResultTest(unittest.TestCase):
         self.assertEqual(job.messages[-1],
                          {'role': 'tool', 'tool_call_id': 'c1',
                           'content': 'Error: empty message'})
+
+    def test_prompt_context_lists_nearby(self):
+        bot = self._bot()
+        bot.client.beings = {
+            1: SimpleNamespace(block_id=42, name='Rill', x=51, y=50),
+        }
+        bot.client.floor_items = {
+            2: SimpleNamespace(block_id=501, name_id=999, amount=2,
+                               x=52, y=50),
+        }
+        with patch('tmw_npc.npc.item_name', return_value='Bat Wing'):
+            ctx = bot._prompt_context('Alice')
+        self.assertIn('Rill (#42)', ctx)
+        self.assertIn('Bat Wing x2 (#501)', ctx)
 
     def test_failed_calls_with_content_do_not_retry(self):
         # A turn that can speak through content is not silent; a

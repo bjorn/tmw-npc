@@ -37,6 +37,7 @@ from .config import load_config, llm_token, resolve_system_prompt
 from .llm import ChatClient, Completion, LlmError
 from .memory import Memory
 from .ratelimit import RateLimiter
+from tmw_mcp.items import item_name
 
 try:
     from .tools import (
@@ -239,7 +240,7 @@ class NpcBot:
             user_text = '\n'.join(p.texts)
             messages = build_messages(
                 self.system_prompt, history, p.sender, p.texts,
-                context=self._memory_context(p.sender))
+                context=self._prompt_context(p.sender))
             log.info('Asking LLM for %s reply to %s', p.channel, p.sender)
             self._jobs.put(LlmJob(key=key, channel=p.channel,
                                   sender=p.sender, user_text=user_text,
@@ -295,7 +296,7 @@ class NpcBot:
             channel = 'whisper' if prefix == 'w' else 'public'
             messages = build_afterthought_messages(
                 self.system_prompt, history,
-                context=self._memory_context(sender),
+                context=self._prompt_context(sender),
                 use_tools=self.tools is not None)
             log.info('Pondering a follow-up for %s', sender)
             self._slow_jobs.put(LlmJob(
@@ -318,10 +319,31 @@ class NpcBot:
             return False
         return True
 
-    def _memory_context(self, sender: str) -> str:
-        if self.memory is None:
-            return ''
-        return self.memory.prompt_block(sender)
+    def _prompt_context(self, sender: str) -> str:
+        """Extra context folded into the system message: what the
+        character can see right now, plus remembered facts."""
+        parts = []
+        client = self.client
+        if client is not None:
+            beings = [b for b in client.nearby_beings(15) if b.name]
+            items = client.nearby_items(15)
+            nearby = []
+            if beings:
+                nearby.append('People and creatures nearby: ' +
+                              ', '.join(f'{b.name} (#{b.block_id})'
+                                        for b in beings[:12]))
+            if items:
+                nearby.append('Items on the ground: ' +
+                              ', '.join(f'{item_name(i.name_id)} '
+                                        f'x{i.amount} (#{i.block_id})'
+                                        for i in items[:12]))
+            if nearby:
+                parts.append('\n'.join(nearby))
+        if self.memory is not None:
+            block = self.memory.prompt_block(sender)
+            if block:
+                parts.append(block)
+        return '\n\n'.join(parts)
 
     def _drain_results(self) -> None:
         """Send finished replies and update conversation history."""

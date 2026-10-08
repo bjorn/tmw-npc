@@ -10,6 +10,7 @@ the game thread.
 import logging
 
 from tmw_mcp.commands import TOOL_SPECS, execute_tool_command
+from tmw_mcp.items import item_name
 
 from .chatlogic import clean_reply
 
@@ -89,6 +90,24 @@ def build_tool_specs(allow: list[str] | None,
             continue
         if name == 'remember':
             spec = dict(REMEMBER_SPEC)
+        elif name == 'pickup':
+            spec = {
+                'name': 'pickup',
+                'command': 'pickup',
+                'description': 'Pick up an item off the ground, by '
+                               'item_id from the nearby items list or '
+                               'by name.',
+                'parameters': {
+                    'type': 'object',
+                    'properties': {
+                        'item_id': {'type': 'integer',
+                                    'description': 'Item block id'},
+                        'name': {'type': 'string',
+                                 'description': 'Item name, e.g. '
+                                                '"Bat Wing"'},
+                    },
+                },
+            }
         elif name == 'emote':
             spec = {
                 'name': 'emote',
@@ -173,6 +192,29 @@ def run_tool(client, name: str, args: dict, *, channel: str,
         clamp_walk(client, kw, cfg.get('walk_clamp_radius', 30))
         args = kw
         cmd = 'walk'
+    elif name == 'pickup':
+        # Accept an item name instead of a bare id, and refuse ids for
+        # items that are not actually on the floor; queue_pickup would
+        # otherwise report a pickup that never happens.
+        iid = args.get('item_id')
+        want = str(args.get('name', '')).lower()
+        if iid is None:
+            it = next((i for i in client.floor_items.values()
+                       if item_name(i.name_id).lower() == want), None)
+            if it is None:
+                return (f'Error: no visible floor item named '
+                        f'{args.get("name")!r}')
+            iid = it.block_id
+        else:
+            try:
+                iid = int(iid)
+            except (ValueError, TypeError):
+                return f'Error: invalid item_id {iid!r}'
+            if not any(i.block_id == iid
+                       for i in client.floor_items.values()):
+                return f'Error: no visible floor item with id {iid}'
+        args = {'item_id': iid}
+        cmd = 'pickup'
     elif name == 'whisper':
         # The sender is fixed by the conversation; models cannot
         # redirect whispers to someone else.
