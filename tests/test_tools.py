@@ -302,7 +302,7 @@ class HandleResultTest(unittest.TestCase):
                          {'role': 'assistant',
                           'content': 'Born in 1981.'})
 
-    def test_all_failed_calls_log_raw_message(self):
+    def test_all_failed_calls_log_raw_and_retry_via_feedback(self):
         bot = self._bot()
         res = self._text_result(
             reply='',
@@ -311,6 +311,12 @@ class HandleResultTest(unittest.TestCase):
             bot._handle_result(res)
         self.assertTrue(any('raw assistant' in line.lower()
                             for line in cm.output))
+        # The error goes back to the model for one more turn.
+        job = bot._jobs.get_nowait()
+        self.assertEqual(job.rounds, 1)
+        self.assertEqual(job.messages[-1],
+                         {'role': 'tool', 'tool_call_id': 'c1',
+                          'content': 'Error: empty message'})
 
 
 class MemoryTest(unittest.TestCase):

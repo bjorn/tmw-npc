@@ -372,10 +372,18 @@ class NpcBot:
                     spoken.append(str(tc.arguments.get('message', '')))
                 elif tc.name in QUERY_TOOLS:
                     saw_query = True
-            # Query results go back to the model for one more turn.
-            # The API wants a tool message for every call in the
-            # assistant message, so all results are included.
-            if (saw_query and res.message and
+            all_failed = (results and all(
+                r.startswith(('Error', 'BLOCKED'))
+                for r in results.values()))
+            if all_failed:
+                log.warning('All tool calls failed; raw assistant '
+                            'message: %r', res.message)
+            # Query results and turns where every call failed go back
+            # to the model for one more turn, so it sees the results
+            # or its errors and can react. The API wants a tool
+            # message for every call in the assistant message, so all
+            # results are included.
+            if ((saw_query or all_failed) and res.message and
                     res.rounds < self.cfg['tool_rounds']):
                 feedback = [{'role': 'tool', 'tool_call_id': tid,
                              'content': r} for tid, r in results.items()]
@@ -385,11 +393,6 @@ class NpcBot:
                     messages=res.messages + [res.message] + feedback,
                     kind=res.kind, tools=res.tools,
                     rounds=res.rounds + 1))
-
-            if results and all(r.startswith(('Error', 'BLOCKED'))
-                               for r in results.values()):
-                log.warning('All tool calls failed; raw assistant '
-                            'message: %r', res.message)
 
         if not spoken:
             reply = clean_reply(res.reply, self.cfg['max_reply_chars'],
