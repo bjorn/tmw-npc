@@ -195,6 +195,20 @@ def salvage_args(verb: str, arg: str) -> dict:
     return {}
 
 
+def build_chime_messages(system_prompt: str, lines: list[str],
+                         context: str = '') -> list[dict]:
+    """Build an ambient chime-in request over recent room chatter."""
+    prompt = system_prompt
+    if context:
+        prompt += '\n\n' + context
+    prompt += (' Recent public chat follows. Reply with a short line '
+               'if you have something natural to add: an observation, '
+               'a joke, a question. Otherwise answer with the single '
+               'word: NOTHING')
+    return [{'role': 'system', 'content': prompt},
+            {'role': 'user', 'content': '\n'.join(lines)}]
+
+
 def trim_history(history: list[dict], max_messages: int) -> list[dict]:
     """Bound a conversation history to the last ``max_messages`` entries."""
     if max_messages <= 0:

@@ -283,6 +283,7 @@ class HandleResultTest(unittest.TestCase):
             'reply_retries': 1,
             'llm_fail_threshold': 3,
             'llm_probe_interval': 300.0,
+            'chime_interval': 120.0,
         }
         bot.char_name = 'Npc'
         bot.memory = None
@@ -298,6 +299,9 @@ class HandleResultTest(unittest.TestCase):
         bot._offline = False
         bot._relogin = False
         bot._next_probe = 0.0
+        bot._ambient_total = 0
+        bot._ambient_seen = 0
+        bot._chime_at = 0.0
         bot._afterthoughts = {}
         bot._jobs = queue.Queue()
         bot._slow_jobs = queue.Queue()
@@ -449,6 +453,34 @@ class HandleResultTest(unittest.TestCase):
             reply='', kind='probe', error='timeout'))
         self.assertTrue(bot._offline)
         self.assertFalse(bot._relogin)
+
+    def test_chime_dispatch_and_speech(self):
+        bot = self._bot()
+        bot.llm_slow = object()
+        bot.system_prompt = 'You are Npc.'
+        bot.tools = None
+        bot.handle_event('chat', SimpleNamespace(
+            block_id=5, message='Rill- : anyone selling apples?'))
+        bot.handle_event('chat', SimpleNamespace(
+            block_id=6, message='Npc : Inferious hi'))
+        bot._dispatch_chime()
+        job = bot._slow_jobs.get_nowait()
+        self.assertEqual(job.kind, 'chime')
+        # The mention line is not part of the chatter prompt.
+        self.assertEqual(job.messages[-1]['content'],
+                         'Rill-: anyone selling apples?')
+        # A chime reply is plain public speech, no sender prefix.
+        res = self._text_result(reply='I have apples!',
+                                kind='chime', channel='public')
+        res.sender = ''
+        bot._handle_result(res)
+        self.assertEqual(bot.client.calls, [('say', 'I have apples!')])
+
+    def test_chime_nothing_stays_silent(self):
+        bot = self._bot()
+        res = self._text_result(reply='NOTHING', kind='chime')
+        bot._handle_result(res)
+        self.assertEqual(bot.client.calls, [])
 
     def test_silent_action_turn_gets_followup(self):
         # A lone sit call leaves the question unanswered; the results

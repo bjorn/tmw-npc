@@ -26,6 +26,7 @@ from tmw_mcp.game import GameClient
 from .chatlogic import (
     BUILTIN_IGNORED_SENDERS,
     build_afterthought_messages,
+    build_chime_messages,
     build_mention_pattern,
     build_messages,
     build_system_prompt,
@@ -165,6 +166,10 @@ class NpcBot:
         self._offline = False
         self._relogin = False
         self._next_probe = 0.0
+        # Ambient chime-in bookkeeping.
+        self._ambient_total = 0
+        self._ambient_seen = 0
+        self._chime_at = time.monotonic() + cfg['chime_interval']
         self._jobs: queue.Queue = queue.Queue()
         self._slow_jobs: queue.Queue = queue.Queue()
         self._results: queue.Queue = queue.Queue()
@@ -216,6 +221,7 @@ class NpcBot:
             if (self._ambient is not None
                     and not self._sender_ignored(sender)):
                 self._ambient.append(f'{sender}: {text[:100]}')
+                self._ambient_total += 1
             if self.cfg['reply_to_mentions'] and \
                     self.mention.search(text):
                 self._queue_text(f'p:{sender}', 'public', sender, text)
@@ -329,13 +335,19 @@ class NpcBot:
         try:
             if channel == 'whisper':
                 client.whisper(sender, reply)
-            elif self.cfg['address_in_public']:
+            elif self.cfg['address_in_public'] and sender:
                 client.say(f'{sender}: {reply}')
             else:
                 client.say(reply)
         except (ConnectionError, OSError) as e:
             log.error('Failed to send reply: %s', e)
             return False
+        if channel == 'public' and self._ambient is not None:
+            # Keep our own lines in the room record so the model
+            # knows what it said.
+            line = f'{sender}: {reply}' if sender else reply
+            self._ambient.append(f'{self.char_name} : {line[:100]}')
+            self._ambient_total += 1
         return True
 
     def _prompt_context(self, sender: str) -> str:
@@ -375,11 +387,34 @@ class NpcBot:
                 parts.append(block)
         return '\n\n'.join(parts)
 
+    def _dispatch_chime(self) -> None:
+        """Occasionally let the model weigh in on ambient chatter."""
+        if (self.llm_slow is None or not self._ambient
+                or self.cfg['chime_interval'] <= 0):
+            return
+        if time.monotonic() < self._chime_at:
+            return
+        # New lines since the last pass, minus ones that mentioned us
+        # (those already get a reply turn).
+        fresh = [line for line
+                 in list(self._ambient)[
+                     self._ambient_seen - self._ambient_total:]
+                 if not self.mention.search(line)]
+        self._chime_at = (time.monotonic()
+                          + self.cfg['chime_interval'])
+        self._ambient_seen = self._ambient_total
+        if not fresh:
+            return
+        self._slow_jobs.put(LlmJob(
+            key='chime', channel='public', sender='', user_text='',
+            kind='chime',
+            messages=build_chime_messages(
+                self.system_prompt, fresh,
+                context=self._prompt_context('')),
+            tools=self.tools))
+
     def _drain_results(self) -> None:
         """Send finished replies and update conversation history."""
-        client = self.client
-        if client is None or client.map_conn is None:
-            return
         while True:
             try:
                 res = self._results.get_nowait()
@@ -415,7 +450,8 @@ class NpcBot:
     def _retry_job(self, res: LlmResult, why: str) -> None:
         """Requeue a reply job once, keeping its messages and tools."""
         log.warning('%s. Raw message: %r', why, res.message)
-        q = self._slow_jobs if res.kind == 'afterthought' else self._jobs
+        q = (self._slow_jobs
+             if res.kind in ('afterthought', 'chime') else self._jobs)
         q.put(LlmJob(key=res.key, channel=res.channel,
                      sender=res.sender, user_text=res.user_text,
                      messages=res.messages, kind=res.kind,
@@ -424,6 +460,10 @@ class NpcBot:
 
     def _handle_result(self, res: LlmResult) -> None:
         """Execute tool calls, speak reply content, update history."""
+        if res.kind != 'probe' and (
+                self.client is None
+                or self.client.map_conn is None):
+            return
         if res.kind == 'probe':
             if res.error:
                 log.info('LLM probe failed, staying offline')
@@ -432,6 +472,9 @@ class NpcBot:
                 self._offline = False
                 self._relogin = True
                 self._llm_errors = 0
+            return
+        client = self.client
+        if client is None or client.map_conn is None:
             return
         if res.error:
             self._llm_errors += 1
@@ -516,11 +559,11 @@ class NpcBot:
                 reply = clean_reply(res.reply,
                                     self.cfg['max_reply_chars'],
                                     char_name=self.char_name)
-                if reply and res.kind == 'afterthought':
+                if reply and res.kind in ('afterthought', 'chime'):
                     if reply.lstrip('*.\'" ').upper().startswith(
                             'NOTHING'):
-                        log.info('Afterthought for %s: nothing to add',
-                                 res.key)
+                        log.info('%s for %s: nothing to add',
+                                 res.kind, res.key)
                         reply = ''
                 if reply:
                     if self.password and self.password in reply:
@@ -702,6 +745,7 @@ class NpcBot:
 
             self._dispatch_pending()
             self._dispatch_afterthoughts()
+            self._dispatch_chime()
             self._drain_results()
             self._maybe_wander()
             client._advance_path()
