@@ -220,10 +220,15 @@ class NpcBot:
                 continue
             if now - p.first_seen < debounce:
                 continue
-            if not self.rate.allow(p.sender):
+            # Per-channel cooldown: p.key is already 'w:<name>' or
+            # 'p:<name>', so whisper and public buckets are separate.
+            cooldown = (self.cfg['whisper_cooldown']
+                        if p.channel == 'whisper'
+                        else self.cfg['sender_cooldown'])
+            if not self.rate.allow(key, cooldown):
                 continue
             del self.pending[key]
-            self.rate.consume(p.sender)
+            self.rate.consume(key)
             history = self.histories.get(key, [])
             user_text = '\n'.join(p.texts)
             messages = build_messages(

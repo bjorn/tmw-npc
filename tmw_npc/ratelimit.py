@@ -19,19 +19,26 @@ class RateLimiter:
         self._last_global = float('-inf')
         self._last_sender: dict[str, float] = {}
 
-    def retry_after(self, sender: str | None = None) -> float:
-        """Seconds until a reply is allowed. 0.0 means allowed now."""
+    def retry_after(self, sender: str | None = None,
+                    cooldown: float | None = None) -> float:
+        """Seconds until a reply is allowed. 0.0 means allowed now.
+
+        ``cooldown`` overrides ``sender_cooldown`` for this check, e.g.
+        a shorter cooldown for whispers.
+        """
         now = self.clock()
         wait = self._last_global + self.min_interval - now
         if sender is not None:
             last = self._last_sender.get(sender)
             if last is not None:
-                wait = max(wait, last + self.sender_cooldown - now)
+                cd = self.sender_cooldown if cooldown is None else cooldown
+                wait = max(wait, last + cd - now)
         return max(0.0, wait)
 
-    def allow(self, sender: str | None = None) -> bool:
+    def allow(self, sender: str | None = None,
+              cooldown: float | None = None) -> bool:
         """True when a reply to ``sender`` may be sent right now."""
-        return self.retry_after(sender) <= 0.0
+        return self.retry_after(sender, cooldown) <= 0.0
 
     def consume(self, sender: str | None = None) -> None:
         """Record that a reply is being sent now."""

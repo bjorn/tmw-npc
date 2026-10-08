@@ -56,6 +56,22 @@ class RateLimiterTest(unittest.TestCase):
         clock.advance(51)
         self.assertTrue(rl.allow('alice'))
 
+    def test_per_channel_cooldown(self):
+        # npc.py keys the limiter by 'w:<name>' / 'p:<name>' and passes
+        # a shorter cooldown for whispers.
+        clock = FakeClock()
+        rl = RateLimiter(min_interval=1, sender_cooldown=15, clock=clock)
+        rl.consume('w:alice')
+        clock.advance(4)
+        self.assertFalse(rl.allow('w:alice', 5))
+        clock.advance(2)
+        self.assertTrue(rl.allow('w:alice', 5))
+        # A whisper reply does not hold back a public reply.
+        rl2 = RateLimiter(min_interval=0, sender_cooldown=15,
+                          clock=clock)
+        rl2.consume('w:alice')
+        self.assertTrue(rl2.allow('p:alice', 15))
+
     def test_retry_after(self):
         clock = FakeClock()
         rl = RateLimiter(min_interval=5, sender_cooldown=60, clock=clock)

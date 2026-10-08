@@ -73,7 +73,9 @@ See `npc-config.example.json` for every option. Highlights:
   `llm_disable_thinking` (default true) sends
   `chat_template_kwargs.enable_thinking=false`, which Qwen3 needs to
   reply in seconds instead of thinking for half a minute first.
-- `min_reply_interval`, `sender_cooldown`: rate limits.
+- `min_reply_interval`, `sender_cooldown`, `whisper_cooldown`: rate
+  limits. `sender_cooldown` covers public chat, `whisper_cooldown`
+  private whispers; each is per-sender, `min_reply_interval` is global.
 - `use_tools`, `tool_allow`: when on (default), replies are OpenAI
   tool calls dispatched onto tmw-mcp commands, so the character can
   speak, emote, sit, walk and more instead of only talking.

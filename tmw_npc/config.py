@@ -66,7 +66,8 @@ DEFAULTS: dict = {
 
     # Rate limiting.
     'min_reply_interval': 5.0,   # seconds between any two replies
-    'sender_cooldown': 60.0,     # seconds between replies to one sender
+    'sender_cooldown': 15.0,     # seconds between public replies to one sender
+    'whisper_cooldown': 5.0,     # seconds between whisper replies to one sender
     'debounce_seconds': 1.5,     # gather burst messages before replying
     'max_queue_seconds': 120.0,  # drop messages queued longer than this
     'history_length': 8,         # context messages kept per sender
@@ -108,6 +109,7 @@ ENV_OVERRIDES: list[tuple[str, str, object]] = [
     ('TMW_NPC_SYSTEM_PROMPT_FILE', 'system_prompt_file', str),
     ('TMW_NPC_MIN_REPLY_INTERVAL', 'min_reply_interval', float),
     ('TMW_NPC_SENDER_COOLDOWN', 'sender_cooldown', float),
+    ('TMW_NPC_WHISPER_COOLDOWN', 'whisper_cooldown', float),
 ]
 
 
