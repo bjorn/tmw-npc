@@ -73,6 +73,10 @@ DEFAULTS: dict = {
     'history_length': 8,         # context messages kept per sender
     'ambient_lines': 8,          # recent public chat lines in context; 0 off
     'max_reply_chars': 200,      # TMW chat line limit is around 200
+    # Circuit breaker: after this many consecutive LLM errors the bot
+    # logs off and probes the endpoint on an interval until it works.
+    'llm_fail_threshold': 3,
+    'llm_probe_interval': 300.0,
 
     # Tool use: the model acts through OpenAI-style tool calls mapped
     # onto tmw-mcp commands (say, emote, walk, ...). tool_allow=None
@@ -113,6 +117,8 @@ ENV_OVERRIDES: list[tuple[str, str, object]] = [
     ('TMW_NPC_SENDER_COOLDOWN', 'sender_cooldown', float),
     ('TMW_NPC_WHISPER_COOLDOWN', 'whisper_cooldown', float),
     ('TMW_NPC_AMBIENT_LINES', 'ambient_lines', int),
+    ('TMW_NPC_LLM_FAIL_THRESHOLD', 'llm_fail_threshold', int),
+    ('TMW_NPC_LLM_PROBE_INTERVAL', 'llm_probe_interval', float),
     ('TMW_NPC_REPLY_RETRIES', 'reply_retries', int),
 ]
 

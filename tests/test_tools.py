@@ -55,6 +55,9 @@ class StubClient:
     def queue_pickup(self, item_id):
         self.calls.append(('pickup', item_id))
 
+    def quit_cleanly(self):
+        self.calls.append(('quit',))
+
     def say(self, message):
         self.calls.append(('say', message))
 
@@ -278,6 +281,8 @@ class HandleResultTest(unittest.TestCase):
             'reply_to_mentions': True,
             'afterthought_delay': 20.0,
             'reply_retries': 1,
+            'llm_fail_threshold': 3,
+            'llm_probe_interval': 300.0,
         }
         bot.char_name = 'Npc'
         bot.memory = None
@@ -288,6 +293,11 @@ class HandleResultTest(unittest.TestCase):
         bot._ambient = deque(maxlen=8)
         bot.mention = build_mention_pattern('Npc')
         bot.ignored = {'npc'}
+        bot.pending = {}
+        bot._llm_errors = 0
+        bot._offline = False
+        bot._relogin = False
+        bot._next_probe = 0.0
         bot._afterthoughts = {}
         bot._jobs = queue.Queue()
         bot._slow_jobs = queue.Queue()
@@ -414,6 +424,31 @@ class HandleResultTest(unittest.TestCase):
         # A second empty turn is dropped for real.
         bot._handle_result(self._text_result(reply='', retries=1))
         self.assertTrue(bot._jobs.empty())
+
+    def test_llm_errors_trip_circuit_breaker(self):
+        bot = self._bot()
+        for _ in range(3):
+            bot._handle_result(self._text_result(reply='',
+                                                 error='timeout'))
+        self.assertTrue(bot._offline)
+        self.assertIsNone(bot.client)
+        self.assertEqual(bot._jobs.qsize(), 0)
+
+    def test_probe_result_relogs_in(self):
+        bot = self._bot()
+        bot._offline = True
+        bot.client = None
+        bot._handle_result(self._text_result(
+            reply='pong', kind='probe', error=''))
+        self.assertFalse(bot._offline)
+        self.assertTrue(bot._relogin)
+        # A failed probe stays offline.
+        bot._relogin = False
+        bot._offline = True
+        bot._handle_result(self._text_result(
+            reply='', kind='probe', error='timeout'))
+        self.assertTrue(bot._offline)
+        self.assertFalse(bot._relogin)
 
     def test_silent_action_turn_gets_followup(self):
         # A lone sit call leaves the question unanswered; the results
