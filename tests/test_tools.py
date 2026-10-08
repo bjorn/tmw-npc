@@ -381,10 +381,14 @@ class HandleResultTest(unittest.TestCase):
             2: SimpleNamespace(block_id=501, name_id=999, amount=2,
                                x=52, y=50),
         }
+        bot.client.inventory = {
+            3: SimpleNamespace(name_id=999, amount=1, equipped=True),
+        }
         with patch('tmw_npc.npc.item_name', return_value='Bat Wing'):
             ctx = bot._prompt_context('Alice')
         self.assertIn('Rill (#42)', ctx)
         self.assertIn('Bat Wing x2 (#501)', ctx)
+        self.assertIn('[3] Bat Wing x1 (worn)', ctx)
 
     def test_failed_calls_with_content_do_not_retry(self):
         # A turn that can speak through content is not silent; a

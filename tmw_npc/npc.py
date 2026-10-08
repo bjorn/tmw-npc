@@ -338,6 +338,14 @@ class NpcBot:
                               ', '.join(f'{item_name(i.name_id)} '
                                         f'x{i.amount} (#{i.block_id})'
                                         for i in items[:12]))
+            if client.inventory:
+                nearby.append('You carry: ' +
+                              ', '.join(
+                                  f'[{idx}] {item_name(i.name_id)} '
+                                  f'x{i.amount}'
+                                  + (' (worn)' if i.equipped else '')
+                                  for idx, i in sorted(
+                                      client.inventory.items())[:12]))
             if nearby:
                 parts.append('\n'.join(nearby))
         if self.memory is not None:
