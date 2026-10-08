@@ -6,3 +6,4 @@ dist/
 .venv/
 credentials.json
 npc-config.json
+npc-memory.json

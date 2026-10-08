@@ -23,6 +23,11 @@ beyond the Python standard library.
   from spamming; messages stuck in the queue too long are dropped.
 - A short per-sender history is kept so follow-up questions have
   context.
+- Replies are OpenAI-style tool calls dispatched onto tmw-mcp's
+  shared command layer (`tmw_mcp.commands`), so the character can act
+  (say, emote, sit, walk, ...) instead of only sending text.
+- A `remember` tool writes durable facts to a JSON file; per-sender
+  memories are injected into prompts so context survives restarts.
 - The LLM call runs on a worker thread; the game loop stays
   responsive and reconnects with backoff if the connection drops.
 
@@ -69,6 +74,16 @@ See `npc-config.example.json` for every option. Highlights:
   `chat_template_kwargs.enable_thinking=false`, which Qwen3 needs to
   reply in seconds instead of thinking for half a minute first.
 - `min_reply_interval`, `sender_cooldown`: rate limits.
+- `use_tools`, `tool_allow`: when on (default), replies are OpenAI
+  tool calls dispatched onto tmw-mcp commands, so the character can
+  speak, emote, sit, walk, follow and more instead of only talking.
+  `tool_allow` (null = the safe default set) picks which commands are
+  exposed; `walk_clamp_radius` bounds how far walk targets may be.
+  Needs tmw-mcp from git or >= 0.1.4 (for `tmw_mcp.commands`).
+- `memory_file`, `memory_max_facts`: a JSON store the model writes to
+  through a `remember` tool. Facts per player (and general notes) are
+  injected back into that player's prompts, so the character
+  recognizes returning people. Set `memory_file` to `""` to disable.
 - `afterthought`, `afterthought_delay`, `afterthought_timeout`: after
   this many idle seconds following a quick reply, a separate
   thinking-enabled call decides whether a follow-up line is worth

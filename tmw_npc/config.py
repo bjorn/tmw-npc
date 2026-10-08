@@ -72,6 +72,20 @@ DEFAULTS: dict = {
     'history_length': 8,         # context messages kept per sender
     'max_reply_chars': 200,      # TMW chat line limit is around 200
 
+    # Tool use: the model acts through OpenAI-style tool calls mapped
+    # onto tmw-mcp commands (say, emote, walk, ...). tool_allow=None
+    # uses the built-in safe default set.
+    'use_tools': True,
+    'tool_allow': None,
+    'walk_clamp_radius': 30.0,  # walk targets stay this close (tiles)
+    'max_tool_calls': 6,        # tool calls executed per completion
+    'tool_rounds': 1,         # follow-up calls for query tool results
+
+    # Long-term memory: the remember tool writes facts here, and they
+    # are injected into the prompt of later conversations.
+    'memory_file': 'npc-memory.json',
+    'memory_max_facts': 24,
+
     # Ambient wandering around the login position.
     'wander': True,
     'wander_min_interval': 90.0,

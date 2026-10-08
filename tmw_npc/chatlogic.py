@@ -28,6 +28,14 @@ AFTERTHOUGHT_INSTRUCTION = (
     'or correcting? If yes, say ONLY that additional line, in '
     'character. If no, reply with exactly the word: NOTHING')
 
+# Variant for tool-using mode: the extra line goes through say.
+AFTERTHOUGHT_INSTRUCTION_TOOLS = (
+    'You answered quickly. Take a moment to reflect on the '
+    'conversation so far: is there something worth adding, clarifying '
+    'or correcting? If yes, say it with the say tool (you may add an '
+    'emote). If no, make no tool calls and reply with exactly the '
+    'word: NOTHING')
+
 
 def split_chat_message(message: str) -> tuple[str, str]:
     """Split a being-chat line into (sender, text).
@@ -90,26 +98,35 @@ def trim_history(history: list[dict], max_messages: int) -> list[dict]:
 
 
 def build_messages(system_prompt: str, history: list[dict],
-                   sender: str, texts: list[str]) -> list[dict]:
+                   sender: str, texts: list[str],
+                   context: str = '') -> list[dict]:
     """Assemble the chat-completions ``messages`` payload.
 
     ``texts`` are the queued lines from one sender, combined into a
     single user message prefixed with the sender name so multi-user
-    conversations stay attributable.
+    conversations stay attributable. ``context`` (e.g. remembered
+    facts) becomes a second system message when non-empty.
     """
     content = f'{sender}: ' + '\n'.join(texts)
-    return ([{'role': 'system', 'content': system_prompt}] +
-            history +
-            [{'role': 'user', 'content': content}])
+    messages = [{'role': 'system', 'content': system_prompt}]
+    if context:
+        messages.append({'role': 'system', 'content': context})
+    return messages + history + [
+        {'role': 'user', 'content': content}]
 
 
-def build_afterthought_messages(system_prompt: str, history: list[dict]
-                                ) -> list[dict]:
+def build_afterthought_messages(system_prompt: str, history: list[dict],
+                                context: str = '',
+                                use_tools: bool = False) -> list[dict]:
     """Assemble the payload for a delayed second-thought pass.
 
     The instruction is a synthetic user turn; it never enters the
     stored history.
     """
-    return ([{'role': 'system', 'content': system_prompt}] +
-            history +
-            [{'role': 'user', 'content': AFTERTHOUGHT_INSTRUCTION}])
+    instruction = (AFTERTHOUGHT_INSTRUCTION_TOOLS if use_tools
+                   else AFTERTHOUGHT_INSTRUCTION)
+    messages = [{'role': 'system', 'content': system_prompt}]
+    if context:
+        messages.append({'role': 'system', 'content': context})
+    return messages + history + [
+        {'role': 'user', 'content': instruction}]

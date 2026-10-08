@@ -33,8 +33,22 @@ from .chatlogic import (
     trim_history,
 )
 from .config import load_config, llm_token, resolve_system_prompt
-from .llm import ChatClient, LlmError
+from .llm import ChatClient, Completion, LlmError
+from .memory import Memory
 from .ratelimit import RateLimiter
+
+try:
+    from .tools import (
+        QUERY_TOOLS,
+        TOOL_MEMORY_NOTE,
+        TOOL_USAGE_NOTE,
+        build_tool_specs,
+        run_tool,
+    )
+    _TOOLS_AVAILABLE = True
+except ImportError:
+    # tmw-mcp < 0.1.4 has no commands module; fall back to text replies.
+    _TOOLS_AVAILABLE = False
 
 log = logging.getLogger('tmw_npc')
 
@@ -58,6 +72,8 @@ class LlmJob:
     user_text: str      # combined lines, for the history
     messages: list      # full payload for the completions API
     kind: str = 'reply'  # 'reply' (fast) or 'afterthought' (thinking)
+    tools: list | None = None
+    rounds: int = 0     # observation-tool follow-ups so far
 
 
 @dataclass
@@ -67,8 +83,13 @@ class LlmResult:
     channel: str
     sender: str
     user_text: str
-    reply: str          # empty on failure
+    reply: str          # content; empty on failure or pure tool calls
     kind: str = 'reply'
+    tool_calls: list = field(default_factory=list)
+    message: dict = field(default_factory=dict)  # raw assistant msg
+    messages: list = field(default_factory=list)  # job context
+    tools: list | None = None
+    rounds: int = 0
 
 
 class NpcBot:
@@ -79,6 +100,20 @@ class NpcBot:
         self.char_name = cfg['char_name']
         self.system_prompt = build_system_prompt(
             resolve_system_prompt(cfg), self.char_name)
+        self.memory = None
+        if cfg.get('memory_file'):
+            self.memory = Memory(cfg['memory_file'],
+                                 cfg.get('memory_max_facts', 24))
+        self.tools = None
+        if cfg.get('use_tools') and not _TOOLS_AVAILABLE:
+            log.warning('use_tools needs tmw-mcp with commands.py '
+                        '(git master or >= 0.1.4); disabling tools')
+        if cfg.get('use_tools') and _TOOLS_AVAILABLE:
+            self.tools = build_tool_specs(
+                cfg.get('tool_allow'), with_memory=self.memory is not None)
+            self.system_prompt += '\n\n' + TOOL_USAGE_NOTE
+            if self.memory is not None:
+                self.system_prompt += ' ' + TOOL_MEMORY_NOTE
         self.mention = build_mention_pattern(self.char_name)
         self.ignored = {s.lower() for s in cfg.get('ignore_senders') or []}
         self.ignored |= BUILTIN_IGNORED_SENDERS
@@ -192,11 +227,27 @@ class NpcBot:
             history = self.histories.get(key, [])
             user_text = '\n'.join(p.texts)
             messages = build_messages(
-                self.system_prompt, history, p.sender, p.texts)
+                self.system_prompt, history, p.sender, p.texts,
+                context=self._memory_context(p.sender))
             log.info('Asking LLM for %s reply to %s', p.channel, p.sender)
             self._jobs.put(LlmJob(key=key, channel=p.channel,
                                   sender=p.sender, user_text=user_text,
-                                  messages=messages))
+                                  messages=messages, tools=self.tools))
+
+    def _run_job(self, llm: ChatClient, job: LlmJob) -> LlmResult:
+        """Run one completion off-thread and package the result."""
+        comp = Completion(content='')
+        try:
+            comp = llm.complete(job.messages, tools=job.tools)
+        except LlmError as e:
+            log.warning('LLM %s error for %s: %s', job.kind, job.sender, e)
+        except Exception as e:
+            log.error('Unexpected LLM error: %s', e, exc_info=True)
+        return LlmResult(
+            key=job.key, channel=job.channel, sender=job.sender,
+            user_text=job.user_text, reply=comp.content, kind=job.kind,
+            tool_calls=comp.tool_calls, message=comp.message,
+            messages=job.messages, tools=job.tools, rounds=job.rounds)
 
     def _llm_worker(self) -> None:
         """Serial worker: one HTTP request at a time off the game thread."""
@@ -205,16 +256,7 @@ class NpcBot:
                 job = self._jobs.get(timeout=0.5)
             except queue.Empty:
                 continue
-            reply = ''
-            try:
-                reply = self.llm.complete(job.messages)
-            except LlmError as e:
-                log.warning('LLM error for %s: %s', job.sender, e)
-            except Exception as e:
-                log.error('Unexpected LLM error: %s', e, exc_info=True)
-            self._results.put(LlmResult(
-                key=job.key, channel=job.channel, sender=job.sender,
-                user_text=job.user_text, reply=reply, kind=job.kind))
+            self._results.put(self._run_job(self.llm, job))
 
     def _slow_llm_worker(self) -> None:
         """Afterthought worker: thinking-enabled calls off the fast path."""
@@ -223,18 +265,7 @@ class NpcBot:
                 job = self._slow_jobs.get(timeout=0.5)
             except queue.Empty:
                 continue
-            reply = ''
-            try:
-                reply = self.llm_slow.complete(job.messages)
-            except LlmError as e:
-                log.warning('Afterthought error for %s: %s',
-                            job.sender, e)
-            except Exception as e:
-                log.error('Unexpected afterthought error: %s', e,
-                          exc_info=True)
-            self._results.put(LlmResult(
-                key=job.key, channel=job.channel, sender=job.sender,
-                user_text='', reply=reply, kind=job.kind))
+            self._results.put(self._run_job(self.llm_slow, job))
 
     def _dispatch_afterthoughts(self) -> None:
         """Queue due reflection passes on the slow worker."""
@@ -251,11 +282,14 @@ class NpcBot:
             prefix, sender = key.split(':', 1)
             channel = 'whisper' if prefix == 'w' else 'public'
             messages = build_afterthought_messages(
-                self.system_prompt, history)
+                self.system_prompt, history,
+                context=self._memory_context(sender),
+                use_tools=self.tools is not None)
             log.info('Pondering a follow-up for %s', sender)
             self._slow_jobs.put(LlmJob(
                 key=key, channel=channel, sender=sender,
-                user_text='', messages=messages, kind='afterthought'))
+                user_text='', messages=messages, kind='afterthought',
+                tools=self.tools))
 
     def _send_reply(self, channel: str, sender: str, reply: str) -> bool:
         """Emit one line into the game. Returns True on success."""
@@ -272,6 +306,11 @@ class NpcBot:
             return False
         return True
 
+    def _memory_context(self, sender: str) -> str:
+        if self.memory is None:
+            return ''
+        return self.memory.prompt_block(sender)
+
     def _drain_results(self) -> None:
         """Send finished replies and update conversation history."""
         client = self.client
@@ -282,36 +321,88 @@ class NpcBot:
                 res = self._results.get_nowait()
             except queue.Empty:
                 break
-            if not res.reply:
-                continue
+            try:
+                self._handle_result(res)
+            except Exception as e:
+                log.error('Result handling error: %s', e, exc_info=True)
+
+    def _handle_result(self, res: LlmResult) -> None:
+        """Execute tool calls, speak reply content, update history."""
+        spoken: list[str] = []
+        feedback: list[dict] = []
+
+        if res.tool_calls:
+            remember = None
+            if self.memory is not None:
+                remember = lambda fact, about: self.memory.remember(
+                    fact, about, default_about=res.sender)
+            results: dict[str, str] = {}
+            saw_query = False
+            for tc in res.tool_calls[:self.cfg['max_tool_calls']]:
+                if not tc.arguments_ok:
+                    log.warning('Bad arguments in tool call %s', tc.name)
+                    continue
+                result = run_tool(self.client, tc.name, tc.arguments,
+                                  channel=res.channel,
+                                  sender=res.sender, cfg=self.cfg,
+                                  remember=remember)
+                log.info('Tool %s(%s): %s', tc.name, tc.arguments,
+                         result)
+                results[tc.id] = result
+                if result.startswith(('Error', 'BLOCKED')):
+                    continue
+                if tc.name == 'say':
+                    spoken.append(str(tc.arguments.get('message', '')))
+                elif tc.name in QUERY_TOOLS:
+                    saw_query = True
+            # Query results go back to the model for one more turn.
+            # The API wants a tool message for every call in the
+            # assistant message, so all results are included.
+            if (saw_query and res.message and
+                    res.rounds < self.cfg['tool_rounds']):
+                feedback = [{'role': 'tool', 'tool_call_id': tid,
+                             'content': r} for tid, r in results.items()]
+                self._jobs.put(LlmJob(
+                    key=res.key, channel=res.channel, sender=res.sender,
+                    user_text=res.user_text,
+                    messages=res.messages + [res.message] + feedback,
+                    kind=res.kind, tools=res.tools,
+                    rounds=res.rounds + 1))
+
+        if not spoken:
             reply = clean_reply(res.reply, self.cfg['max_reply_chars'],
                                 char_name=self.char_name)
-            if not reply:
-                continue
-            if self.password and self.password in reply:
-                log.warning('Blocked reply leaking credentials')
-                continue
-            if res.kind == 'afterthought':
+            if reply and res.kind == 'afterthought':
                 if reply.lstrip('*.\'" ').upper().startswith('NOTHING'):
                     log.info('Afterthought for %s: nothing to add',
                              res.key)
-                    continue
-            if not self._send_reply(res.channel, res.sender, reply):
-                continue
-            log.info('Replied to %s via %s%s: %s', res.sender,
-                     res.channel,
-                     ' (afterthought)' if res.kind == 'afterthought'
-                     else '', reply)
-            history = self.histories.setdefault(res.key, [])
-            if res.kind == 'reply':
-                history.append({'role': 'user', 'content':
-                                f'{res.sender}: {res.user_text}'})
-            history.append({'role': 'assistant', 'content': reply})
-            self.histories[res.key] = trim_history(
-                history, self.cfg['history_length'])
-            if res.kind == 'reply' and self.llm_slow is not None:
-                self._afterthoughts[res.key] = (
-                    time.monotonic() + self.cfg['afterthought_delay'])
+                    reply = ''
+            if reply:
+                if self.password and self.password in reply:
+                    log.warning('Blocked reply leaking credentials')
+                elif self._send_reply(res.channel, res.sender, reply):
+                    spoken.append(reply)
+
+        if not spoken and not res.tool_calls:
+            return
+        summary = ' '.join(spoken)
+        if not summary:
+            summary = ' '.join(f'[{tc.name}]' for tc in res.tool_calls)
+        log.info('Replied to %s via %s%s: %s', res.sender,
+                 res.channel,
+                 ' (afterthought)' if res.kind == 'afterthought'
+                 else '', summary)
+        history = self.histories.setdefault(res.key, [])
+        if res.kind == 'reply' and res.rounds == 0:
+            history.append({'role': 'user', 'content':
+                            f'{res.sender}: {res.user_text}'})
+        if summary:
+            history.append({'role': 'assistant', 'content': summary})
+        self.histories[res.key] = trim_history(
+            history, self.cfg['history_length'])
+        if res.kind == 'reply' and self.llm_slow is not None:
+            self._afterthoughts[res.key] = (
+                time.monotonic() + self.cfg['afterthought_delay'])
 
     # ------------------------------------------------------------------
     # Ambient wandering (game thread)
