@@ -380,6 +380,16 @@ class NpcBot:
             except Exception as e:
                 log.error('Result handling error: %s', e, exc_info=True)
 
+    def _retry_job(self, res: LlmResult, why: str) -> None:
+        """Requeue a reply job once, keeping its messages and tools."""
+        log.warning('%s. Raw message: %r', why, res.message)
+        q = self._slow_jobs if res.kind == 'afterthought' else self._jobs
+        q.put(LlmJob(key=res.key, channel=res.channel,
+                     sender=res.sender, user_text=res.user_text,
+                     messages=res.messages, kind=res.kind,
+                     tools=res.tools, rounds=res.rounds,
+                     retries=res.retries + 1))
+
     def _handle_result(self, res: LlmResult) -> None:
         """Execute tool calls, speak reply content, update history."""
         spoken: list[str] = []
@@ -448,18 +458,8 @@ class NpcBot:
             parts = parse_pseudo_actions(res.reply)
             if (parts is not None
                     and res.retries < self.cfg['reply_retries']):
-                log.warning('Pseudo tool calls in %s reply, '
-                            'retrying. Raw message: %r',
-                            res.kind, res.message)
-                job = LlmJob(key=res.key, channel=res.channel,
-                             sender=res.sender,
-                             user_text=res.user_text,
-                             messages=res.messages, kind=res.kind,
-                             tools=res.tools, rounds=res.rounds,
-                             retries=res.retries + 1)
-                q = (self._slow_jobs if res.kind == 'afterthought'
-                     else self._jobs)
-                q.put(job)
+                self._retry_job(res, f'Pseudo tool calls in {res.kind} '
+                                'reply, retrying')
                 return
             if parts is None:
                 reply = clean_reply(res.reply,
@@ -502,6 +502,9 @@ class NpcBot:
                                                       '')))
 
         if not spoken and not res.tool_calls:
+            if (not res.reply.strip()
+                    and res.retries < self.cfg['reply_retries']):
+                self._retry_job(res, f'Empty {res.kind} reply, retrying')
             return
         summary = ' '.join(spoken)
         if not summary:

@@ -406,6 +406,15 @@ class HandleResultTest(unittest.TestCase):
         self.assertIn('Rill-: nice weather', ctx)
         self.assertNotIn('own echo', ctx)
 
+    def test_empty_reply_retries_once(self):
+        bot = self._bot()
+        bot._handle_result(self._text_result(reply=''))
+        job = bot._jobs.get_nowait()
+        self.assertEqual(job.retries, 1)
+        # A second empty turn is dropped for real.
+        bot._handle_result(self._text_result(reply='', retries=1))
+        self.assertTrue(bot._jobs.empty())
+
     def test_silent_action_turn_gets_followup(self):
         # A lone sit call leaves the question unanswered; the results
         # go back so the model can still say something.
