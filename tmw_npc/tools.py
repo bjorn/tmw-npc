@@ -37,10 +37,12 @@ EMOTES = {
 # main loop), and 'follow' (it is driven by tmw-mcp's run_auto_behaviors
 # tick, which this loop does not run, so it would silently do nothing
 # and could drag the NPC across maps).
+# Commands safe for a social NPC. 'say' is deliberately absent: the
+# model speaks through message content anyway, and advertising it
+# only produced empty say({}) calls roughly half the time.
 DEFAULT_TOOL_ALLOW = [
-    'say', 'emote', 'sit', 'stand', 'face', 'walk', 'pickup',
-    'equip', 'respawn', 'party_reply', 'state', 'inventory', 'map',
-    'remember',
+    'emote', 'sit', 'stand', 'face', 'walk', 'pickup', 'equip',
+    'respawn', 'party_reply', 'state', 'inventory', 'map', 'remember',
 ]
 
 # Commands whose results carry information the model may want to react
@@ -70,15 +72,15 @@ _SPECS = {s['name']: s for s in TOOL_SPECS}
 
 # Appended to the system prompt when tool use is enabled.
 TOOL_USAGE_NOTE = (
-    'You act in the game world by calling tools. Speak with the say '
-    'tool; it delivers your line to the person you are talking to, '
-    'so never prefix their name yourself. Physical actions only '
-    'happen through tools: to sit, stand, walk, pick something up or '
-    'show an emote, call that tool; writing *sits* or emote(happy) in '
-    'your reply does nothing. You can call several tools in one turn. '
-    'If you are asked to act AND answer, do both: call the action '
-    'tools and still reply out loud with say. Always pass every '
-    'required argument; a call with missing arguments does nothing.')
+    'You act in the game world by calling tools, but you speak in '
+    'your normal reply text; it goes to the person you are talking '
+    'to, so never prefix their name or write "say:" yourself. '
+    'Physical actions only happen through tools: to sit, stand, '
+    'walk, pick something up or show an emote, call that tool; '
+    'writing *sits* or emote(happy) in your reply does nothing. You '
+    'can call several tools in one turn, and still write your spoken '
+    'reply as text in the same answer. Always pass every required '
+    'argument; a call with missing arguments does nothing.')
 
 TOOL_MEMORY_NOTE = (
     'Use the remember tool to store facts worth keeping about people '
