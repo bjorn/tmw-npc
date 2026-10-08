@@ -41,6 +41,8 @@ class StubClient:
         self.player = SimpleNamespace(x=50, y=50, map_name='test')
         self.beings = {}
         self.floor_items = {}
+        self.inventory = {}
+        self.map_conn = SimpleNamespace(send_packet=lambda *a: None)
 
     def nearby_beings(self, radius=20):
         return list(self.beings.values())
@@ -213,6 +215,21 @@ class RunToolTest(unittest.TestCase):
         run_tool(self.client, 'pickup', {'item_id': 77},
                  channel='public', sender='A', cfg=CFG)
         self.assertEqual(self.client.calls, [('pickup', 77)])
+
+    def test_equip_by_name(self):
+        self.client.inventory = {
+            2: SimpleNamespace(name_id=999, amount=1, equipped=False)}
+        with patch('tmw_npc.tools.item_name',
+                   return_value='Cotton Shirt'):
+            result = run_tool(self.client, 'equip',
+                              {'name': 'cotton shirt'},
+                              channel='public', sender='A', cfg=CFG)
+        self.assertEqual(result, 'Equipping item at index 2')
+
+    def test_equip_bad_index(self):
+        result = run_tool(self.client, 'equip', {'index': 9},
+                          channel='public', sender='A', cfg=CFG)
+        self.assertTrue(result.startswith('Error'))
 
     def test_walk_bad_coordinates(self):
         result = run_tool(self.client, 'walk', {'x': 'abc', 'y': 1},

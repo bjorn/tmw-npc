@@ -32,14 +32,15 @@ EMOTES = {
 }
 
 # Commands safe for a social NPC. Excludes anything that can move items
-# or zeny (trade/drop/use/equip/buy/sell), combat, NPC dialogs, stats,
+# or zeny (trade/drop/use/buy/sell), combat, NPC dialogs, stats,
 # 'online' (its packet polling would eat chat events meant for the
 # main loop), and 'follow' (it is driven by tmw-mcp's run_auto_behaviors
 # tick, which this loop does not run, so it would silently do nothing
 # and could drag the NPC across maps).
 DEFAULT_TOOL_ALLOW = [
     'say', 'emote', 'sit', 'stand', 'face', 'walk', 'pickup',
-    'respawn', 'party_reply', 'state', 'inventory', 'map', 'remember',
+    'equip', 'respawn', 'party_reply', 'state', 'inventory', 'map',
+    'remember',
 ]
 
 # Commands whose results carry information the model may want to react
@@ -108,6 +109,24 @@ def build_tool_specs(allow: list[str] | None,
                         'name': {'type': 'string',
                                  'description': 'Item name, e.g. '
                                                 '"Bat Wing"'},
+                    },
+                },
+            }
+        elif name == 'equip':
+            spec = {
+                'name': 'equip',
+                'command': 'equip',
+                'description': 'Equip or unequip an inventory item, '
+                               'by index from the inventory list or '
+                               'by name.',
+                'parameters': {
+                    'type': 'object',
+                    'properties': {
+                        'index': {'type': 'integer',
+                                  'description': 'Inventory index'},
+                        'name': {'type': 'string',
+                                 'description': 'Item name, e.g. '
+                                                '"Cotton Shirt"'},
                     },
                 },
             }
@@ -218,6 +237,27 @@ def run_tool(client, name: str, args: dict, *, channel: str,
                 return f'Error: no visible floor item with id {iid}'
         args = {'item_id': iid}
         cmd = 'pickup'
+    elif name == 'equip':
+        index = args.get('index')
+        if index is None:
+            want = str(args.get('name', '')).lower()
+            it = next((i for i in client.inventory.values()
+                       if item_name(i.name_id).lower() == want), None)
+            if it is None:
+                return (f'Error: no inventory item named '
+                        f'{args.get("name")!r}')
+            # inventory is keyed by index; find the matching key.
+            index = next(k for k, v in client.inventory.items()
+                         if v is it)
+        else:
+            try:
+                index = int(index)
+            except (ValueError, TypeError):
+                return f'Error: invalid index {index!r}'
+            if index not in client.inventory:
+                return f'Error: no inventory item at index {index}'
+        args = {'index': index}
+        cmd = 'equip'
     elif name == 'whisper':
         # The sender is fixed by the conversation; models cannot
         # redirect whispers to someone else.
