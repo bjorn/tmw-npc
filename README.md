@@ -81,7 +81,9 @@ See `npc-config.example.json` for every option. Highlights:
   speak, emote, sit, walk and more instead of only talking.
   `tool_allow` (null = the safe default set) picks which commands are
   exposed. `walk` uses the full requested destination, with long
-  walks split into shorter segments by tmw-mcp.
+  walks split into shorter segments by tmw-mcp. With a game client
+  that supports warp-aware walking, pass `npc_name` instead of `x`
+  and `y` to walk to a reachable tile next to a visible NPC.
   Needs tmw-mcp 0.1.4 or newer (for `tmw_mcp.commands`).
 - `reachable_exits` lists warp tiles reachable on the current map,
   with labels, destination maps, and arrival coordinates when the

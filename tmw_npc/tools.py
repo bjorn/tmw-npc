@@ -11,6 +11,7 @@ import logging
 
 from tmw_mcp.commands import TOOL_SPECS, execute_tool_command
 from tmw_mcp.items import item_name
+from tmw_mcp.maps import load_collision
 
 from .chatlogic import clean_reply
 
@@ -51,10 +52,15 @@ COMBAT_TOOLS = {'attack', 'hunt', 'stop_attack'}
 EXIT_TOOLS = {'reachable_exits', 'go_to_exit'}
 DIALOG_TOOLS = {'npc', 'npc_next', 'npc_close', 'npc_choose',
                 'npc_input_str', 'npc_input_int'}
+FIRST_NPC_BLOCK_ID = 110000000  # tmwAthena START_NPC_NUM
 
 
 def is_monster(being) -> bool:
     return being.species >= 1002 and being.max_hp > 0
+
+
+def is_npc(being) -> bool:
+    return being.block_id >= FIRST_NPC_BLOCK_ID and not is_monster(being)
 
 # Commands whose results carry information the model may want to react
 # to; their outputs are fed back for one follow-up turn.
@@ -110,6 +116,18 @@ def build_tool_specs(allow: list[str] | None,
             continue
         if name == 'remember':
             spec = dict(REMEMBER_SPEC)
+        elif name == 'walk' and 'go_to_exit' in _SPECS:
+            spec = dict(_SPECS['walk'],
+                        description='Walk to coordinates (x, y), or pass '
+                                    'npc_name alone to walk next to a visible NPC.',
+                        parameters={
+                            'type': 'object',
+                            'properties': {
+                                **_SPECS['walk']['parameters']['properties'],
+                                'npc_name': {'type': 'string',
+                                             'description': 'Exact NPC name'},
+                            },
+                        })
         elif name == 'pickup':
             spec = {
                 'name': 'pickup',
@@ -183,6 +201,39 @@ def build_tool_specs(allow: list[str] | None,
     return out
 
 
+def _walk_to_npc(client, name) -> str:
+    if not isinstance(name, str) or not name.strip():
+        return 'Error: npc_name must be a nonempty string'
+    matches = [b for b in client.beings.values() if is_npc(b)
+               and b.name.casefold() == name.strip().casefold()]
+    if len(matches) != 1:
+        return (f'Error: multiple visible NPCs named {name!r}; use coordinates'
+                if matches else f'Error: no visible NPC named {name!r}')
+    npc = matches[0]
+    p = client.player
+    start = (p.x, p.y)
+    if abs(p.x - npc.x) + abs(p.y - npc.y) == 1:
+        return f'Already next to {npc.name} at {start}'
+    cmap = load_collision(p.map_name)
+    if cmap is None:
+        return f'Error: no collision data for {p.map_name}'
+    occupied = {(b.x, b.y) for b in client.beings.values()
+                if b.block_id != client.account_id}
+    routes = []
+    for x, y in ((npc.x - 1, npc.y), (npc.x + 1, npc.y),
+                 (npc.x, npc.y - 1), (npc.x, npc.y + 1)):
+        if (x, y) in occupied or cmap.is_warp(x, y):
+            continue
+        path = cmap.find_path(*start, x, y, avoid_warps=True)
+        if path is not None:
+            routes.append((len(path), x, y))
+    if not routes:
+        return f'Error: no reachable unoccupied tile next to {npc.name}'
+    _, x, y = min(routes)
+    client.walk_path(x, y, avoid_warps=True)
+    return f'Walking next to {npc.name} at ({x}, {y})'
+
+
 def run_tool(client, name: str, args: dict, *, channel: str,
              sender: str, cfg: dict, remember=None) -> str:
     """Execute one model-requested tool call. Returns a result string.
@@ -238,6 +289,15 @@ def run_tool(client, name: str, args: dict, *, channel: str,
         args = {'emote_id': emote_id}
         cmd = 'emote'
     elif name == 'walk':
+        if 'npc_name' in args:
+            if 'x' in args or 'y' in args:
+                return 'Error: pass npc_name or coordinates, not both'
+            if 'go_to_exit' not in _SPECS:
+                return 'Error: walking by NPC name requires a newer tmw-mcp'
+            try:
+                return _walk_to_npc(client, args['npc_name'])
+            except OSError as e:
+                return f'Error: walk failed: {e}'
         if any(type(args.get(k)) is not int or not 0 <= args[k] < 1024
                for k in ('x', 'y')):
             return 'Error: walk coordinates must be integers from 0 to 1023'

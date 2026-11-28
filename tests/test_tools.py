@@ -79,8 +79,9 @@ class StubClient:
     def emote(self, emote_id):
         self.calls.append(('emote', emote_id))
 
-    def walk_path(self, x, y, callback=None):
-        self.calls.append(('walk', x, y))
+    def walk_path(self, x, y, callback=None, *, avoid_warps=False):
+        self.calls.append(('walk', x, y, 'avoid_warps') if avoid_warps
+                          else ('walk', x, y))
 
     def sit(self):
         self.calls.append(('sit',))
@@ -235,6 +236,30 @@ class RunToolTest(unittest.TestCase):
             run_tool(self.client, 'walk', {'x': 120, 'y': 90},
                      channel='public', sender='A', cfg=CFG)
         self.assertEqual(self.client.calls, [('walk', 120, 90)])
+
+    @unittest.skipUnless('go_to_exit' in {s['name'] for s in TOOL_SPECS},
+                         'requires warp-aware walking in tmw-mcp')
+    def test_walk_to_npc_selects_reachable_adjacent_tile(self):
+        npc_id = 110000001
+        self.client.beings = {
+            npc_id: SimpleNamespace(block_id=npc_id, species=154, max_hp=0,
+                                    name='Sorfina', x=53, y=50),
+            101: SimpleNamespace(block_id=101, name='Sorfina', x=53, y=49),
+        }
+        cmap = CollisionMap('test', 56, 53, [[True] * 56 for _ in range(53)],
+                            [(52, 50, 1, 1)])
+        cmap.data[50][54] = False
+        with patch('tmw_npc.tools.load_collision', return_value=cmap):
+            result = run_tool(self.client, 'walk', {'npc_name': 'sorfina'},
+                              channel='public', sender='A', cfg=CFG)
+        self.assertEqual(result, 'Walking next to Sorfina at (53, 51)')
+        self.assertEqual(self.client.calls, [('walk', 53, 51, 'avoid_warps')])
+
+    def test_walk_rejects_mixed_target_arguments(self):
+        result = run_tool(self.client, 'walk', {'npc_name': 'Sorfina', 'x': 53},
+                          channel='public', sender='A', cfg=CFG)
+        self.assertTrue(result.startswith('Error:'))
+        self.assertEqual(self.client.calls, [])
 
     def test_exit_tools_follow_custom_allowlist(self):
         for name in EXIT_TOOLS:
@@ -395,7 +420,8 @@ class HandleResultTest(unittest.TestCase):
         packets = []
         client.map_conn = SimpleNamespace(send_packet=packets.append)
         npc_id = 110000001
-        client.beings[npc_id] = SimpleNamespace(species=100, max_hp=0)
+        client.beings[npc_id] = SimpleNamespace(block_id=npc_id, species=100,
+                                               max_hp=0)
         bot._handle_result(self._text_result(
             reply='', user_text='Ask about the cave', tools=bot.tools,
             tool_calls=[ToolCall(id='open', name='npc',
@@ -571,7 +597,7 @@ class HandleResultTest(unittest.TestCase):
         }
         with patch('tmw_npc.npc.item_name', return_value='Bat Wing'):
             ctx = bot._prompt_context('Alice')
-        self.assertIn('Rill (#42)', ctx)
+        self.assertIn('Rill (#42) at (51, 50)', ctx)
         self.assertIn('Bat Wing x2 (#501)', ctx)
         self.assertIn('[3] Bat Wing x1 (worn)', ctx)
         self.assertIn('map test at (50, 50)', ctx)

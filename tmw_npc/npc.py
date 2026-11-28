@@ -47,11 +47,13 @@ try:
     from .tools import (
         COMBAT_TOOLS,
         DIALOG_TOOLS,
+        FIRST_NPC_BLOCK_ID,
         QUERY_TOOLS,
         TOOL_MEMORY_NOTE,
         TOOL_USAGE_NOTE,
         build_tool_specs,
         is_monster,
+        is_npc,
         run_tool,
     )
     _TOOLS_AVAILABLE = True
@@ -69,7 +71,6 @@ DIALOG_PACKET_TIMEOUT = 10.0
 DIALOG_MAX_ATTEMPTS = 3
 DIALOG_MAX_STEPS = 20
 AMBIENT_CONTEXT_PREFIX = 'Recent public chat (background only, '
-FIRST_NPC_BLOCK_ID = 110000000  # tmwAthena START_NPC_NUM
 
 
 @dataclass
@@ -372,7 +373,7 @@ class NpcBot:
                 or npc_id == client.account_id):
             return 'Error: select a visible NPC by its integer ID'
         being = client.beings.get(npc_id)
-        if being is None or is_monster(being):
+        if being is None or not is_npc(being):
             return 'Error: select a visible NPC by its integer ID'
         result = run_tool(client, 'npc', {'npc_id': npc_id},
                           channel=res.channel, sender=res.sender, cfg=self.cfg)
@@ -691,14 +692,15 @@ class NpcBot:
                 nearby.append(f'In NPC dialog with #{self._dialog.npc_id}.')
             if beings:
                 nearby.append('People and creatures nearby: ' +
-                              ', '.join(f'{b.name} (#{b.block_id})'
+                              ', '.join(f'{b.name} (#{b.block_id}) '
+                                        f'at ({b.x}, {b.y})'
                                         for b in beings[:12]))
             if _TOOLS_AVAILABLE:
                 monsters = [b for b in visible if is_monster(b)]
                 if monsters:
                     nearby.append('Attackable monsters nearby: ' +
                                   ', '.join(f'{being_display_name(b)} '
-                                            f'(#{b.block_id})'
+                                            f'(#{b.block_id}) at ({b.x}, {b.y})'
                                             for b in monsters[:12]))
             if self._combat_summary:
                 nearby.append(self._combat_summary)
@@ -1184,10 +1186,10 @@ class NpcBot:
             client.send_ping()
             tick_count += 1
             if tick_count % 25 == 0 and any(
-                    t['function']['name'] == 'npc' for t in self.tools or []):
+                    t['function']['name'] in ('npc', 'walk')
+                    for t in self.tools or []):
                 for being in client.nearby_beings(15):
-                    if (being.block_id >= FIRST_NPC_BLOCK_ID
-                            and not being.name and not is_monster(being)):
+                    if not being.name and is_npc(being):
                         client.request_name(being.block_id)
 
 
