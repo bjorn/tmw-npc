@@ -49,7 +49,8 @@ class StubClient:
         self.calls = []
         self.account_id = 100
         self.player = SimpleNamespace(x=50, y=50, map_name='test',
-                                      hp=50, max_hp=100)
+                                      hp=50, max_hp=100, base_level=2,
+                                      base_exp=40, next_base_exp=100)
         self._auto_attack_target = 0
         self._hunt_type = ''
         self.beings = {}
@@ -505,7 +506,7 @@ class HandleResultTest(unittest.TestCase):
         rt.assert_called_once()
         job = bot._jobs.get_nowait()
         self.assertEqual(job.rounds, 1)
-        tail = job.messages[-4:]
+        tail = job.messages[-5:-1]
         self.assertIs(tail[0], assistant_msg)
         self.assertEqual(tail[1:], [
             {'role': 'tool', 'tool_call_id': 'c1',
@@ -550,12 +551,13 @@ class HandleResultTest(unittest.TestCase):
         # The error goes back to the model for one more turn.
         job = bot._jobs.get_nowait()
         self.assertEqual(job.rounds, 1)
-        self.assertEqual(job.messages[-1],
+        self.assertEqual(job.messages[-2],
                          {'role': 'tool', 'tool_call_id': 'c1',
                           'content': 'Error: empty message'})
 
     def test_prompt_context_lists_nearby(self):
         bot = self._bot()
+        bot.client._hunt_type = 'Maggot'
         bot.client.beings = {
             1: SimpleNamespace(block_id=42, name='Rill', x=51, y=50,
                                species=7, max_hp=0),
@@ -572,16 +574,31 @@ class HandleResultTest(unittest.TestCase):
         self.assertIn('Rill (#42)', ctx)
         self.assertIn('Bat Wing x2 (#501)', ctx)
         self.assertIn('[3] Bat Wing x1 (worn)', ctx)
+        self.assertIn('map test at (50, 50)', ctx)
+        self.assertIn('HP 50/100; base level 2; base XP 40/100; hunting Maggot', ctx)
 
     def test_ambient_chat_in_context(self):
         bot = self._bot()
         bot.handle_event('chat', SimpleNamespace(
             block_id=5, message='Rill- : nice weather'))
         bot.handle_event('chat', SimpleNamespace(
-            block_id=0, message='Inferious : own echo'))
+            block_id=bot.client.account_id, message='Inferious : own echo'))
         ctx = bot._prompt_context('Alice')
         self.assertIn('Rill-: nice weather', ctx)
         self.assertNotIn('own echo', ctx)
+        self.assertNotIn('nice weather', bot._prompt_context('Rill-'))
+
+    def test_ambient_echo_retries_without_ambient_context(self):
+        bot = self._bot()
+        bot.handle_event('chat', SimpleNamespace(
+            block_id=5, message='Rill- : nice weather'))
+        messages = [{'role': 'system', 'content': bot._prompt_context('Alice')}]
+        bot._handle_result(self._text_result(
+            reply='Rill-: nice weather', messages=messages))
+        job = bot._jobs.get_nowait()
+        self.assertEqual(job.retries, 1)
+        self.assertNotIn('nice weather', job.messages[0]['content'])
+        self.assertEqual(bot.client.calls, [])
 
     def test_empty_reply_retries_once(self):
         bot = self._bot()
@@ -645,9 +662,10 @@ class HandleResultTest(unittest.TestCase):
         bot._handle_result(res)
         self.assertEqual(bot.client.calls, [])
 
-    def test_combat_summary_posts_only_after_interval_and_can_stop_combat(self):
+    def test_combat_summary_posts_only_after_interval_and_cannot_stop_hunt(self):
         bot = self._bot()
         bot.client._auto_attack_target = 7
+        bot.client._hunt_type = 'Bat'
         bot.client.beings[7] = SimpleNamespace(
             species=1002, max_hp=50, name='Bat')
         with patch('tmw_npc.npc.time.monotonic', return_value=0):
@@ -668,12 +686,12 @@ class HandleResultTest(unittest.TestCase):
             self.assertIn('dealt 10 damage, took 0 damage',
                           job.messages[-1]['content'])
             self.assertIn('Bat x1', bot._prompt_context('Alice'))
-            self.assertEqual([t['function']['name'] for t in job.tools],
-                             ['stop_attack'])
+            self.assertIsNone(job.tools)
             bot._handle_result(self._text_result(
-                key=job.key, kind='combat', tools=job.tools, reply='NOTHING',
+                key=job.key, kind='combat', tools=bot.tools, reply='NOTHING',
                 tool_calls=[ToolCall(id='c1', name='stop_attack', arguments={})]))
-            self.assertEqual(bot.client.calls, [('stand',)])
+            self.assertEqual(bot.client.calls, [])
+            self.assertEqual(bot.client._hunt_type, 'Bat')
             bot._dispatch_combat_summary()
             self.assertTrue(bot._jobs.empty())
 
@@ -761,18 +779,34 @@ class HandleResultTest(unittest.TestCase):
                           'content': 'Sitting down'})
         self.assertEqual(bot.client.calls, [('sit',)])
 
-    def test_failed_calls_with_content_do_not_retry(self):
-        # A turn that can speak through content is not silent; a
-        # follow-up would send a second line.
+    def test_failed_action_suppresses_unverified_content(self):
         bot = self._bot()
-        res = self._text_result(
-            reply='hi there',
-            tool_calls=[ToolCall(id='c1', name='say', arguments={})])
-        with self.assertLogs('tmw_npc', 'WARNING'):
+        res = self._text_result(reply='The exit leads to Moravia.',
+                                tool_calls=[ToolCall(
+                                    id='c1', name='go_to_exit',
+                                    arguments={'x': 50, 'y': 54})])
+        with patch('tmw_npc.npc.run_tool', return_value='Error: not an exit'):
             bot._handle_result(res)
-        self.assertTrue(bot._jobs.empty())
+        job = bot._jobs.get_nowait()
+        self.assertNotIn('Moravia', str(job.messages))
+        self.assertEqual(job.messages[-2]['content'], 'Error: not an exit')
+        self.assertEqual(bot.client.calls, [])
+
+    def test_exit_query_waits_for_results_before_speaking(self):
+        bot = self._bot()
+        res = self._text_result(reply='There is a portal to Moravia.',
+                                tool_calls=[ToolCall(
+                                    id='c1', name='reachable_exits', arguments={})])
+        with patch('tmw_npc.npc.run_tool', return_value='(54, 60): 15 steps'):
+            bot._handle_result(res)
+        job = bot._jobs.get_nowait()
+        self.assertEqual(job.messages[-2]['content'], '(54, 60): 15 steps')
+        self.assertNotIn('Moravia', str(job.messages))
+        self.assertEqual(bot.client.calls, [])
+        bot._handle_result(self._text_result(
+            rounds=job.rounds, reply='The closest exit is at (54, 60).'))
         self.assertEqual(bot.client.calls,
-                         [('whisper', 'Alice', 'hi there')])
+                         [('whisper', 'Alice', 'The closest exit is at (54, 60).')])
 
 
 class MemoryTest(unittest.TestCase):

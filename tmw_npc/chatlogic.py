@@ -28,11 +28,11 @@ AFTERTHOUGHT_INSTRUCTION = (
     'or correcting? If yes, say ONLY that additional line, in '
     'character. If no, reply with exactly the word: NOTHING')
 
-# Variant for tool-using mode: the extra line goes through say.
+# Variant for tool-using mode: speech is still normal reply content.
 AFTERTHOUGHT_INSTRUCTION_TOOLS = (
     'You answered quickly. Take a moment to reflect on the '
     'conversation so far: is there something worth adding, clarifying '
-    'or correcting? If yes, say it with the say tool (you may add an '
+    'or correcting? If yes, write only the additional line (you may add an '
     'emote). If no, make no tool calls and reply with exactly the '
     'word: NOTHING')
 

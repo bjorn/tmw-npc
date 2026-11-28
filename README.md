@@ -83,7 +83,9 @@ See `npc-config.example.json` for every option. Highlights:
   exposed. `walk` uses the full requested destination, with long
   walks split into shorter segments by tmw-mcp.
   Needs tmw-mcp 0.1.4 or newer (for `tmw_mcp.commands`).
-- `reachable_exits` lists warp tiles reachable on the current map;
+- `reachable_exits` lists warp tiles reachable on the current map,
+  with labels, destination maps, and arrival coordinates when the
+  installed game client and map data provide them;
   `go_to_exit` walks to one without crossing another warp. These tools
   require a tmw-mcp build that includes them; version 0.1.4 does not.
 - `npc` opens dialog with a visible NPC during a direct reply. The bot
@@ -96,8 +98,8 @@ See `npc-config.example.json` for every option. Highlights:
   there was combat activity, the model gets a private summary of damage
   dealt and taken, current HP, and observed monster deaths. Taking
   damage or landing a likely finishing blow brings the summary forward
-  to when both LLM workers are idle. The model can stop an ongoing
-  fight from that summary, but cannot start one.
+  to when both LLM workers are idle. Combat summaries are read-only
+  and cannot interrupt an ongoing hunt.
 - `memory_file`, `memory_max_facts`: a JSON store the model writes to
   through a `remember` tool. Facts per player (and general notes) are
   injected back into that player's prompts, so the character
