@@ -94,7 +94,8 @@ See `npc-config.example.json` for every option. Highlights:
   `go_to_exit` walks to one without crossing another warp. These tools
   require a tmw-mcp build that includes them; version 0.1.4 does not.
 - `npc` opens dialog with a visible NPC during a direct reply. The bot
-  handles each new menu, Next, input, or Close prompt privately. An
+  also handles server-triggered dialog during requested walks. Each new
+  menu, Next, input, or Close prompt goes to the model privately. An
   invalid response or missing tool call is retried after three seconds.
   After three failed attempts at the same step, it cancels the menu or
   reconnects if there is no safe cancel. Shops are not supported.

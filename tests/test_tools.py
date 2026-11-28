@@ -15,9 +15,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from tmw_mcp.commands import TOOL_SPECS
 from tmw_mcp.game import GameClient
 from tmw_mcp.maps import CollisionMap
-from tmw_mcp.packets import (InventoryAdd, NpcChoice, NpcClose, NpcMessage,
+from tmw_mcp.packets import (InventoryAdd, NpcChoice, NpcClose, NpcMessage, NpcNext,
                              build_npc_click, build_npc_close,
-                             build_npc_menu_choice)
+                             build_npc_menu_choice, build_npc_next)
 
 from tmw_npc.chatlogic import build_mention_pattern
 from tmw_npc.llm import LlmError, ToolCall, parse_completion
@@ -471,6 +471,44 @@ class HandleResultTest(unittest.TestCase):
         job = bot._jobs.get_nowait()
         self.assertIn('Failed to reach (1,0)', job.messages[-1]['content'])
         self.assertIsNone(job.tools)
+
+    def test_server_dialog_takes_over_requested_walk(self):
+        bot = self._bot()
+        self._begin_walk(bot)
+        client = bot.client
+        packets = []
+        client.map_conn.send_packet = packets.append
+        npc_id = 110000001
+        # Some dialog text does not carry an NPC ID; the Next packet does.
+        bot.handle_event(*client._handle_packet(NpcMessage(
+            message='You should get dressed now.')))
+        bot.handle_event(*client._handle_packet(NpcNext(npc_id=npc_id)))
+        self.assertIsNone(bot._walk_turn)
+        self.assertIsNone(client._path_goal)
+        self.assertTrue(client.npc_dialog_open)
+        bot._dispatch_dialog()
+        job = bot._jobs.get_nowait()
+        self.assertIn('Walk over and talk to Sorfina', job.messages[-1]['content'])
+        self.assertIn('You should get dressed now.', job.messages[-1]['content'])
+        self._dialog_reply(bot, job, ToolCall(
+            id='next', name='npc_next', arguments={}))
+        bot.handle_event(*client._handle_packet(NpcClose(npc_id=npc_id)))
+        bot._dispatch_dialog()
+        self._dialog_reply(bot, bot._jobs.get_nowait(), ToolCall(
+            id='close', name='npc_close', arguments={}))
+        bot._dispatch_walk_result()
+        self.assertEqual(packets, [build_npc_next(npc_id), build_npc_close(npc_id)])
+        self.assertTrue(bot._jobs.empty())
+        self.assertIsNone(bot._dialog)
+        self.assertIn('You should get dressed now.', bot._prompt_context('Alice'))
+
+    def test_server_dialog_does_not_run_without_requested_walk(self):
+        bot = self._bot()
+        bot.client = GameClient()
+        bot.handle_event(*bot.client._handle_packet(NpcNext(npc_id=110000001)))
+        bot._dispatch_dialog()
+        self.assertIsNone(bot._dialog)
+        self.assertTrue(bot._jobs.empty())
 
     def test_replaced_walk_invalidates_queued_continuation(self):
         bot = self._bot()

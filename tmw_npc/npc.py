@@ -447,12 +447,41 @@ class NpcBot:
         return result
 
     def _record_dialog_event(self, etype: str, data) -> None:
-        dialog = self._dialog
-        if dialog is None:
+        action = {
+            'npc_next': 'npc_next', 'npc_choice': 'npc_choose',
+            'npc_close': 'npc_close', 'npc_int_input_request': 'npc_input_int',
+            'npc_str_input_request': 'npc_input_str',
+        }.get(etype)
+        if not action and etype not in ('npc_message', 'shop_choice'):
             return
+        client = self.client
         npc_id = getattr(data, 'npc_id', None)
         if etype == 'npc_message' and npc_id == 0:
-            npc_id = self.client.npc_id
+            npc_id = client.npc_id
+        dialog = self._dialog
+        walk = self._walk_turn
+        if (dialog is None and walk and walk.client is client
+                and (not walk.outcome or walk.outcome.startswith('[Walk] Arrived'))
+                and npc_id and npc_id == client.npc_id
+                and any(t['function']['name'] == 'npc' for t in self.tools or [])):
+            being = client.beings.get(npc_id)
+            label = getattr(being, 'name', '') or f'NPC #{npc_id}'
+            dialog = self._dialog = DialogSession(
+                npc_id, walk.request.user_text,
+                time.monotonic() + DIALOG_PACKET_TIMEOUT, label=label)
+            # The server dialog takes over from movement and any queued arrival reply.
+            self._walk_turn = None
+            self._afterthoughts.pop(walk.request.key, None)
+            client._cancel_path()
+            client.npc_dialog_open = True
+            log.info('Server opened NPC dialog #%d during a requested walk', npc_id)
+            self._record_recent_event(
+                f'{label} opened dialog during your walk. Movement stopped.')
+            if etype != 'npc_message':
+                for line in client.npc_dialog[-12:]:
+                    self._record_recent_event(f'{label} said: {line}')
+        if dialog is None:
+            return
         if npc_id != dialog.npc_id:
             return
         if etype == 'npc_message':
@@ -464,11 +493,6 @@ class NpcBot:
         if etype == 'shop_choice':
             self._abort_dialog('shop interactions are not supported')
             return
-        action = {
-            'npc_next': 'npc_next', 'npc_choice': 'npc_choose',
-            'npc_close': 'npc_close', 'npc_int_input_request': 'npc_input_int',
-            'npc_str_input_request': 'npc_input_str',
-        }.get(etype)
         if action:
             log.info('NPC dialog #%d is waiting for %s', dialog.npc_id, action)
             dialog.action = action
