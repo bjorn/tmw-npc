@@ -4,7 +4,7 @@ Talks to any endpoint that accepts
 ``POST {model, messages, tools?}`` and returns
 ``choices[0].message`` with ``content`` and optionally ``tool_calls``,
 for example the Hetzner inference API at
-``https://inference.hetzner.com/api/v1/chat/completions``.
+``https://inference.hetzner.com/v1/chat/completions``.
 """
 
 import json
