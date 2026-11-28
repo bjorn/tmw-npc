@@ -418,15 +418,19 @@ class HandleResultTest(unittest.TestCase):
         base.update(kw)
         return LlmResult(**base)
 
-    def _begin_walk(self, bot):
+    def _begin_walk(self, bot, npc_id=None):
         bot.system_prompt = 'You are Npc.'
         bot.client = GameClient()
         bot.client.map_conn = SimpleNamespace(send_packet=lambda packet: None)
         bot.client.player.map_name = 'test'
+        calls = [ToolCall(id='walk', name='walk', arguments={'x': 1, 'y': 0})]
+        if npc_id is not None:
+            bot.client.beings[npc_id] = SimpleNamespace(
+                block_id=npc_id, species=154, max_hp=0, name='Sorfina', x=2, y=0)
+            calls.append(ToolCall(id='npc', name='npc', arguments={'npc_id': npc_id}))
         res = self._text_result(
             reply='', user_text='Walk over and talk to Sorfina', tools=bot.tools,
-            tool_calls=[ToolCall(id='walk', name='walk',
-                                 arguments={'x': 1, 'y': 0})])
+            tool_calls=calls)
         with patch('tmw_mcp.commands.load_collision', return_value=None), \
                 patch('tmw_mcp.maps.load_collision', return_value=None):
             bot._handle_result(res)
@@ -472,6 +476,38 @@ class HandleResultTest(unittest.TestCase):
         job = bot._jobs.get_nowait()
         self.assertEqual(job.messages[-1]['content'], 'You could not reach (1,0).')
         self.assertIsNone(job.tools)
+
+    def test_batched_npc_click_waits_for_arrival_without_retry(self):
+        bot = self._bot()
+        npc_id = 110000001
+        self._begin_walk(bot, npc_id)
+        self.assertIsNone(bot._dialog)
+        client = bot.client
+        packets = []
+        client.map_conn.send_packet = packets.append
+        client.player.x = 1
+        client._walk_response_received = True
+        client._walk_arrival = 0
+        client._advance_path()
+        bot._dispatch_walk_result()
+        bot._dispatch_walk_result()
+        self.assertEqual(packets, [build_npc_click(npc_id)])
+        self.assertEqual(bot._dialog.npc_id, npc_id)
+        self.assertTrue(bot._jobs.empty())
+
+    def test_failed_walk_does_not_send_deferred_click(self):
+        bot = self._bot()
+        self._begin_walk(bot, 110000001)
+        packets = []
+        bot.client.map_conn.send_packet = packets.append
+        bot.client._walk_sent_at = 0
+        bot.client._advance_path()
+        bot._dispatch_walk_result()
+        job = bot._jobs.get_nowait()
+        self.assertIn('queued NPC interaction did not run', job.messages[-1]['content'])
+        self.assertIsNone(job.tools)
+        self.assertEqual(packets, [])
+        self.assertIsNone(bot._dialog)
 
     def test_server_dialog_takes_over_requested_walk(self):
         bot = self._bot()
@@ -560,6 +596,42 @@ class HandleResultTest(unittest.TestCase):
             key=job.key, kind='dialog', reply='', tool_calls=list(calls)))
         bot._drain_results()
 
+    def test_npc_range_notice_only_accepts_server_feedback(self):
+        bot, _, npc_id = self._open_menu()
+        bot.system_prompt = 'You are Npc.'
+        bot._dialog.action = ''
+        bot.client.npc_waiting_choice = False
+        notice = 'Guide : ##BPlease move closer.'
+        bot.handle_event('chat', SimpleNamespace(block_id=123, message=notice))
+        self.assertTrue(bot._jobs.empty())
+        bot.handle_event('chat', SimpleNamespace(block_id=0, message=notice))
+        job = bot._jobs.get_nowait()
+        self.assertEqual(job.kind, 'npc_range')
+        self.assertIn('You were too far from Guide', job.messages[-1]['content'])
+        self.assertIn('Ask about the cave', job.messages[0]['content'])
+        self.assertEqual([tool['function']['name'] for tool in job.tools], ['walk'])
+        self.assertFalse(bot.client.npc_dialog_open)
+        self.assertFalse(bot._relogin)
+        bot.handle_event('chat', SimpleNamespace(block_id=0, message=notice))
+        self.assertTrue(bot._jobs.empty())
+
+    def test_npc_range_dialog_after_arrival_closes_without_retrying_walk(self):
+        bot, packets, npc_id = self._open_menu()
+        bot.system_prompt = 'You are Npc.'
+        bot._dialog.request.kind = 'walk_result'
+        bot.client.npc_waiting_choice = False
+        bot.handle_event(*bot.client._handle_packet(NpcMessage(
+            npc_id=npc_id, message='You cannot reach that far.')))
+        bot.handle_event(*bot.client._handle_packet(NpcClose(npc_id=npc_id)))
+        self.assertTrue(bot._jobs.empty())
+        bot._dispatch_dialog()
+        self._dialog_reply(bot, bot._jobs.get_nowait(), ToolCall(
+            id='close', name='npc_close', arguments={}))
+        job = bot._jobs.get_nowait()
+        self.assertEqual(packets[-1], build_npc_close(npc_id))
+        self.assertIn('You cannot reach that far.', job.messages[-1]['content'])
+        self.assertIsNone(job.tools)
+
     def test_dialog_follows_choice_then_closes_and_ignores_stale_result(self):
         bot, packets, npc_id = self._open_menu()
         bot._dispatch_dialog()
@@ -575,7 +647,10 @@ class HandleResultTest(unittest.TestCase):
         self.assertEqual([t['function']['name'] for t in choice.tools],
                          ['npc_choose'])
         tool = ToolCall(id='choice', name='npc_choose', arguments={'choice': 1})
-        self._dialog_reply(bot, choice, tool)
+        with self.assertLogs('tmw_npc', 'INFO') as logs:
+            self._dialog_reply(bot, choice, tool)
+        self.assertIn(f"NPC dialog #{npc_id} ('Guide'): selected option 1: 'Cave'",
+                      '\n'.join(logs.output))
         self.assertEqual(packets[-1], build_npc_menu_choice(npc_id, 1))
         bot.handle_event(*bot.client._handle_packet(NpcClose(npc_id=npc_id)))
         bot._dispatch_dialog()

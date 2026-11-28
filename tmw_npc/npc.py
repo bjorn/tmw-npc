@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 from collections import Counter, deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from tmw_mcp.bot import run_auto_behaviors
 from tmw_mcp.credentials import load_credentials, password_for_safety_check
@@ -140,6 +140,8 @@ class DialogSession:
     error: str = ''
     label: str = ''
     selections: list[str] = field(default_factory=list)
+    request: LlmResult | None = None
+    range_feedback: str = ''
 
 
 @dataclass
@@ -151,6 +153,7 @@ class WalkTurn:
     path_callback: object = None
     dispatched: bool = False
     npc_name: str = ''
+    deferred_dialog: tuple[int, LlmResult] | None = None
 
 
 class NpcBot:
@@ -310,6 +313,8 @@ class NpcBot:
             self._queue_text(f'w:{data.sender}', 'whisper',
                              data.sender, data.message)
         elif etype == 'chat':
+            if data.block_id == 0 and self._handle_npc_range_notice(data.message):
+                return
             if data.block_id == 0 or (client and data.block_id == client.account_id):
                 return  # our own echo
             sender, text = split_chat_message(data.message)
@@ -421,8 +426,6 @@ class NpcBot:
 
     def _start_dialog(self, args, res: LlmResult) -> str:
         client = self.client
-        if self._walk_turn and not self._walk_turn.outcome:
-            return 'Error: wait for the current walk to finish before opening dialog'
         if self._dialog or client.npc_dialog_open:
             return 'Error: an NPC interaction is already active'
         if client._auto_attack_target or client._hunt_type:
@@ -434,6 +437,15 @@ class NpcBot:
         being = client.beings.get(npc_id)
         if being is None or not is_npc(being):
             return 'Error: select a visible NPC by its integer ID'
+        walk = self._walk_turn
+        if walk and not walk.dispatched:
+            if (walk.client is not client or walk.request.key != res.key
+                    or (walk.outcome and not walk.outcome.startswith('[Walk] Arrived at '))):
+                return 'Error: cannot open dialog during another or failed walk'
+            if walk.deferred_dialog and walk.deferred_dialog[0] != npc_id:
+                return 'Error: another NPC interaction is already queued for arrival'
+            walk.deferred_dialog = (npc_id, res)
+            return f'Queued NPC #{npc_id} interaction for after arrival'
         result = run_tool(client, 'npc', {'npc_id': npc_id},
                           channel=res.channel, sender=res.sender, cfg=self.cfg)
         if not result.startswith(('Error', 'BLOCKED')):
@@ -442,9 +454,52 @@ class NpcBot:
             self._dialog = DialogSession(
                 npc_id, res.user_text,
                 time.monotonic() + DIALOG_PACKET_TIMEOUT,
-                label=getattr(being, 'name', '') or f'NPC #{npc_id}')
+                label=getattr(being, 'name', '') or f'NPC #{npc_id}',
+                request=res)
             self._record_recent_event(f'Clicked {self._dialog.label} to start dialog.')
         return result
+
+    def _handle_npc_range_notice(self, message: str) -> bool:
+        dialog = self._dialog
+        if (dialog is None or dialog.request is None or dialog.steps
+                or dialog.action or dialog.range_feedback
+                or self.client.npc_id != dialog.npc_id):
+            return False
+        sender, text = split_chat_message(message)
+        text = text.removeprefix('##B').strip()
+        if not ((sender == dialog.label and text == 'Please move closer.')
+                or (sender == 'Server'
+                    and text == 'You need to move closer to interact with this npc.')):
+            return False
+        self._dialog = None
+        self.client._reset_npc_dialog()
+        self._prompt_npc_range_failure(dialog, text)
+        return True
+
+    def _prompt_npc_range_failure(self, dialog: DialogSession, text: str) -> None:
+        update = f'You were too far from {dialog.label}: {text}'
+        log.info('NPC #%d rejected interaction: %s', dialog.npc_id, text)
+        self._record_recent_event(update)
+        res = dialog.request
+        if res is None:
+            return
+        self._afterthoughts.pop(res.key, None)
+        # Only a direct click gets an approach attempt. A click after arrival
+        # can report failure but cannot launch another approach.
+        tools = [t for t in res.tools or []
+                 if res.kind == 'reply' and t['function']['name'] == 'walk']
+        instruction = (f'If continuing the request, use walk with npc_name '
+                       f'{dialog.label!r} to approach. Do not click again yet.'
+                       if tools else 'Report the range failure; do not retry.')
+        self._enqueue_job(LlmJob(
+            key=res.key, channel=res.channel, sender=res.sender,
+            user_text=res.user_text, kind='npc_range', tools=tools or None,
+            messages=[
+                {'role': 'system', 'content':
+                 f'{self.system_prompt}\n\n{self._prompt_context(res.sender, res.channel)}'
+                 f'\n\nPrevious player request: {res.user_text}\n{instruction}'},
+                {'role': 'user', 'content': update},
+            ]))
 
     def _record_dialog_event(self, etype: str, data) -> None:
         action = {
@@ -486,6 +541,8 @@ class NpcBot:
             return
         if etype == 'npc_message':
             self._record_recent_event(f'{dialog.label} said: {data.message}')
+            if data.message.strip() == 'You cannot reach that far.':
+                dialog.range_feedback = data.message.strip()
         elif etype == 'npc_choice':
             choices = ' | '.join(f'{i}. {text}' for i, text
                                  in enumerate(data.choices, 1) if text)
@@ -631,17 +688,26 @@ class NpcBot:
                 result = run_tool(client, action, args, channel='', sender='',
                                   cfg=self.cfg)
                 if not result.startswith(('Error', 'BLOCKED')):
-                    log.info('NPC dialog #%d: %s completed', dialog.npc_id, action)
                     if action == 'npc_choose':
                         selection = f'option {choice}: {choice_text[:250]}'
+                        journal_text = choice_text
+                        if self.password:
+                            journal_text = journal_text.replace(self.password, '[redacted]')
+                        log.info('NPC dialog #%d (%r): selected option %d: %r',
+                                 dialog.npc_id, dialog.label, choice,
+                                 journal_text[:250])
                         dialog.selections.append(selection)
                         self._record_recent_event(
                             f'With {dialog.label}, you selected {selection}')
                     elif action in ('npc_input_int', 'npc_input_str'):
                         self._record_recent_event(f'You submitted input to {dialog.label}.')
+                    if action != 'npc_choose':
+                        log.info('NPC dialog #%d: %s completed', dialog.npc_id, action)
                     if action == 'npc_close':
                         self._record_recent_event(f'You closed the dialog with {dialog.label}.')
                         self._dialog = None
+                        if dialog.range_feedback:
+                            self._prompt_npc_range_failure(dialog, dialog.range_feedback)
                     else:
                         dialog.steps += 1
                         dialog.action = ''
@@ -708,8 +774,25 @@ class NpcBot:
             update = walk.outcome
         self._record_recent_event(update)
         res = walk.request
-        tools = [tool for tool in res.tools or []
-                 if tool['function']['name'] == 'npc' and arrived]
+        walk.dispatched = True
+        self._afterthoughts.pop(res.key, None)
+        if walk.deferred_dialog:
+            npc_id, res = walk.deferred_dialog
+            if arrived:
+                result = self._start_dialog(
+                    {'npc_id': npc_id}, replace(res, kind='walk_result'))
+                log.info('Deferred NPC #%d after arrival: %s', npc_id, result)
+                if not result.startswith(('Error', 'BLOCKED')):
+                    self._walk_turn = None
+                    return
+                update += f' The queued NPC interaction could not start: {result}'
+                self._record_recent_event(result)
+            else:
+                update += ' The queued NPC interaction did not run.'
+        available = self.tools if res.kind == 'npc_range' else res.tools
+        tools = [tool for tool in available or []
+                 if tool['function']['name'] == 'npc'
+                 and arrived and not walk.deferred_dialog]
         next_step = (
             'If the previous request still calls for talking to an NPC, call `npc` '
             'with arguments {"npc_id": ID}, replacing ID with that NPC\'s '
@@ -727,8 +810,6 @@ class NpcBot:
              f'{res.user_text}'},
             {'role': 'user', 'content': update},
         ]
-        walk.dispatched = True
-        self._afterthoughts.pop(res.key, None)
         self._enqueue_job(LlmJob(
             key=res.key, channel=res.channel, sender=res.sender,
             user_text=res.user_text, messages=messages, kind='walk_result',
@@ -1075,9 +1156,10 @@ class NpcBot:
                         and tc.name not in BACKGROUND_TOOLS):
                     results[tc.id] = 'Error: not available in background turns'
                     continue
-                if res.kind == 'walk_result' and (
-                        tc.name != 'npc' or not res.tools):
-                    results[tc.id] = 'Error: tool not available after walking'
+                if ((res.kind == 'walk_result' and tc.name != 'npc')
+                        or (res.kind == 'npc_range' and tc.name != 'walk')
+                        or (res.kind in ('walk_result', 'npc_range') and not res.tools)):
+                    results[tc.id] = 'Error: tool not available in this follow-up'
                     continue
                 if i >= self.cfg['max_tool_calls']:
                     results[tc.id] = ('Error: skipped, too many tool '
@@ -1102,8 +1184,11 @@ class NpcBot:
                         'walk', 'go_to_exit', 'pickup', 'attack', 'hunt',
                         'respawn'}:
                     result = 'Error: finish the NPC dialog before taking that action'
-                elif tc.name in ('walk', 'go_to_exit') and res.kind == 'reply':
-                    result = self._execute_walk(tc.name, tc.arguments, res, remember)
+                elif tc.name in ('walk', 'go_to_exit') and res.kind in ('reply', 'npc_range'):
+                    if res.kind == 'npc_range' and self._walk_turn is not None:
+                        result = 'Error: a walk is already in progress'
+                    else:
+                        result = self._execute_walk(tc.name, tc.arguments, res, remember)
                 else:
                     result = run_tool(self.client, tc.name, tc.arguments,
                                       channel=res.channel,
@@ -1132,12 +1217,12 @@ class NpcBot:
             silent = not spoken and not res.reply.strip()
             needs_grounding = not spoken and (
                 saw_query or (bool(failures)
-                              and res.kind in ('reply', 'walk_result')))
+                              and res.kind in ('reply', 'walk_result', 'npc_range')))
             if ((needs_grounding or
                  (silent and res.kind == 'reply' and not self._dialog
                   and not (self._walk_turn and self._walk_turn.request is res)))
                     and res.message
-                    and res.kind != 'walk_result'
+                    and res.kind not in ('walk_result', 'npc_range')
                     and res.rounds < self.cfg['tool_rounds']):
                 feedback = [{'role': 'tool', 'tool_call_id': tid,
                              'content': r} for tid, r in results.items()]
@@ -1174,7 +1259,7 @@ class NpcBot:
             # tool calls. Re-ask once; if it fails again, speak the
             # prose and execute the verbs it wrote.
             parts = parse_pseudo_actions(res.reply)
-            if (parts is not None and res.kind != 'walk_result'
+            if (parts is not None and res.kind not in ('walk_result', 'npc_range')
                     and res.retries < self.cfg['reply_retries']):
                 self._retry_job(res, f'Pseudo tool calls in {res.kind} '
                                 'reply, retrying')
@@ -1212,7 +1297,7 @@ class NpcBot:
                             line = self._fit_chat_reply(line, res.channel, res.sender)
                             if line and self._send_reply(res.channel, res.sender, line):
                                 spoken.append(line)
-                    elif (_TOOLS_AVAILABLE and res.kind != 'walk_result'
+                    elif (_TOOLS_AVAILABLE and res.kind not in ('walk_result', 'npc_range')
                           and (res.kind not in ('afterthought', 'chime')
                                or seg in BACKGROUND_TOOLS)
                           and not self._dialog
@@ -1232,7 +1317,8 @@ class NpcBot:
                                                       '')))
 
         if not spoken and not res.tool_calls:
-            if (res.kind != 'walk_result' and not res.reply.strip() and not res.error
+            if (res.kind not in ('walk_result', 'npc_range')
+                    and not res.reply.strip() and not res.error
                     and res.retries < self.cfg['reply_retries']):
                 self._retry_job(res, f'Empty {res.kind} reply, retrying')
             return
