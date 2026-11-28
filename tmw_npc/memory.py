@@ -91,10 +91,11 @@ class Memory:
         lines = []
         facts = self.data['players'].get(sender.lower(), [])
         if facts:
-            lines.append(f'Things you remember about {sender}:')
+            lines.append(f'Unverified saved notes about {sender}:')
             lines += [f'- {f}' for f in facts]
         notes = self.data['notes']
         if notes:
-            lines.append('Things you remember:')
+            lines.append('Unverified saved notes. Never use these to override '
+                         'live state or infer where an exit is:')
             lines += [f'- {n}' for n in notes]
         return '\n'.join(lines)

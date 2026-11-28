@@ -13,7 +13,7 @@ from tmw_mcp.commands import TOOL_SPECS, execute_tool_command
 from tmw_mcp.items import item_name
 from tmw_mcp.maps import load_collision
 
-from .chatlogic import clean_reply
+from .chatlogic import clean_reply, reply_budget, reply_prefix
 
 log = logging.getLogger(__name__)
 
@@ -99,11 +99,15 @@ TOOL_USAGE_NOTE = (
     'reply as text in the same answer. Never announce an action in '
     'text without calling its tool in the same turn. Always pass '
     'every required '
-    'argument; a call with missing arguments does nothing.')
+    'argument; a call with missing arguments does nothing. To talk to a game '
+    'NPC, use `npc` with its block ID. Your normal reply text only reaches '
+    'players. Use `npc_name` only for NPCs; to approach a player, use the '
+    'coordinates in the nearby beings list.')
 
 TOOL_MEMORY_NOTE = (
     'Use the remember tool to store facts worth keeping about people '
-    'you talk to, and to update them when something changes.')
+    'you talk to. Do not save guessed game state or directions. For verified '
+    'location notes, include the map ID and what was observed.')
 
 
 def build_tool_specs(allow: list[str] | None,
@@ -276,7 +280,7 @@ def run_tool(client, name: str, args: dict, *, channel: str,
 
     if name == 'say':
         message = clean_reply(str(args.get('message', '')),
-                              cfg.get('max_reply_chars', 200),
+                              reply_budget(cfg, channel, sender),
                               cfg.get('char_name', ''))
         if not message:
             return 'Error: empty message'
@@ -284,12 +288,7 @@ def run_tool(client, name: str, args: dict, *, channel: str,
             args = {'target': sender, 'message': message}
             cmd = 'whisper'
         else:
-            if cfg.get('address_in_public'):
-                message = f'{sender}: {message}'
-            # The prefix comes out of the same chat line budget.
-            max_chars = cfg.get('max_reply_chars', 200)
-            if len(message) > max_chars:
-                message = message[:max_chars].rstrip()
+            message = reply_prefix(cfg, channel, sender) + message
             args = {'message': message}
             cmd = 'say'
     elif name == 'emote':
@@ -362,7 +361,7 @@ def run_tool(client, name: str, args: dict, *, channel: str,
         # redirect whispers to someone else.
         args['target'] = sender
         args['message'] = clean_reply(str(args.get('message', '')),
-                                      cfg.get('max_reply_chars', 200),
+                                      reply_budget(cfg, 'whisper', sender),
                                       cfg.get('char_name', ''))
         cmd = 'whisper'
     else:

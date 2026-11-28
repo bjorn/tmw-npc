@@ -74,7 +74,7 @@ DEFAULTS: dict = {
     'ambient_lines': 8,          # recent public chat lines in context; 0 off
     'chime_interval': 120.0,     # seconds between ambient chime-in
                                  # checks; 0 disables
-    'max_reply_chars': 200,      # TMW chat line limit is around 200
+    'max_reply_chars': 200,      # Outgoing chat budget in UTF-8 bytes
     # Circuit breaker: after this many consecutive LLM errors the bot
     # logs off and probes the endpoint on an interval until it works.
     'llm_fail_threshold': 3,

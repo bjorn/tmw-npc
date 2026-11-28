@@ -447,6 +447,9 @@ class HandleResultTest(unittest.TestCase):
         self.assertEqual(job.kind, 'walk_result')
         self.assertIn('Walk over and talk to Sorfina', job.messages[-2]['content'])
         self.assertIn('Arrived at (1,0)', job.messages[-1]['content'])
+        self.assertIn('call `npc`', job.messages[-1]['content'])
+        self.assertIn('never to the NPC', job.messages[-1]['content'])
+        self.assertIn('Sorfina', job.messages[0]['content'])
         self.assertEqual([t['function']['name'] for t in job.tools], ['npc'])
         bot._dispatch_walk_result()
         self.assertTrue(bot._jobs.empty())
@@ -505,6 +508,8 @@ class HandleResultTest(unittest.TestCase):
         bot, packets, npc_id = self._open_menu()
         bot._dispatch_dialog()
         choice = bot._jobs.get_nowait()
+        self.assertIn('Avatar sex at login: unknown',
+                      choice.messages[0]['content'])
         self.assertIn('Ask about the cave', choice.messages[-1]['content'])
         self.assertIn('1. Cave', choice.messages[-1]['content'])
         self.assertIn('`npc_choose` with arguments {"choice": 1}',
@@ -752,6 +757,29 @@ class HandleResultTest(unittest.TestCase):
         bot._handle_result(res)
         self.assertEqual(bot.client.calls, [])
 
+    def test_background_respawn_is_not_advertised_or_executed(self):
+        bot = self._bot()
+        self.assertNotIn('respawn', {t['function']['name']
+                                     for t in bot._background_tools()})
+        with patch('tmw_npc.npc.run_tool') as run:
+            bot._handle_result(self._text_result(
+                kind='afterthought', reply='NOTHING',
+                tool_calls=[ToolCall(id='c1', name='respawn', arguments={})]))
+        run.assert_not_called()
+
+    def test_public_reply_budget_matches_prompt_and_wire_message(self):
+        bot = self._bot()
+        bot.cfg['max_reply_chars'] = 24
+        bot.cfg['address_in_public'] = True
+        self.assertIn('at most 17 UTF-8 bytes', bot._prompt_context('Alice'))
+        self.assertIn('at most 24 UTF-8 bytes',
+                      bot._prompt_context('Alice', 'whisper'))
+        with self.assertLogs('tmw_npc', 'INFO') as logs:
+            bot._handle_result(self._text_result(
+                channel='public', reply='Caf\u00e9 first, then the other exits.'))
+        self.assertEqual(bot.client.calls, [('say', 'Alice: Caf\u00e9 first,...')])
+        self.assertTrue(any('17-byte body budget' in line for line in logs.output))
+
     def test_combat_summary_posts_only_after_interval_and_cannot_stop_hunt(self):
         bot = self._bot()
         bot.client._auto_attack_target = 7
@@ -936,6 +964,9 @@ class MemoryTest(unittest.TestCase):
         self.assertIn('Alice', block)
         self.assertIn('likes cats', block)
         self.assertEqual(m.prompt_block('Bob'), '')
+        m.remember('The exit is at (50, 54).', about='self')
+        self.assertIn('Never use these to override live state',
+                      m.prompt_block('Bob'))
 
     def test_missing_file_ok(self):
         m = Memory(os.path.join(self.dir.name, 'nope.json'))

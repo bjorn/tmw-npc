@@ -67,12 +67,22 @@ def build_system_prompt(template: str, char_name: str) -> str:
             f'\n\nYou are playing the character {char_name}.')
 
 
-def clean_reply(text: str, max_chars: int,
+def reply_prefix(cfg: dict, channel: str, sender: str) -> str:
+    return (f'{sender}: ' if channel == 'public' and sender
+            and cfg.get('address_in_public') else '')
+
+
+def reply_budget(cfg: dict, channel: str, sender: str) -> int:
+    prefix = reply_prefix(cfg, channel, sender)
+    return max(0, cfg.get('max_reply_chars', 200) - len(prefix.encode('utf-8')))
+
+
+def clean_reply(text: str, max_chars: int | None,
                 char_name: str = '') -> str:
     """Make raw LLM output safe to send as one chat line.
 
     Strips surrounding quotes, a echoed ``OwnName:`` prefix, collapses
-    newlines and whitespace, and truncates to ``max_chars``.
+    newlines and whitespace, and fits the UTF-8 byte budget if given.
     """
     text = text.strip()
     # Remove one layer of wrapping quotes some models add.
@@ -88,9 +98,23 @@ def clean_reply(text: str, max_chars: int,
     # real actions go through tools.
     text = re.sub(r'\*[^*\n]*\*', '', text)
     text = ' '.join(text.split())
-    if len(text) > max_chars:
-        text = text[:max_chars].rstrip()
+    if max_chars is not None:
+        text = fit_reply(text, max_chars)
     return text
+
+
+def fit_reply(text: str, budget: int) -> str:
+    encoded = text.encode('utf-8')
+    if len(encoded) <= budget:
+        return text
+    if budget <= 3:
+        return encoded[:budget].decode('utf-8', errors='ignore').rstrip()
+    head = encoded[:budget - 3].decode('utf-8', errors='ignore')
+    if not text[len(head):].startswith(' ') and not head.endswith(' '):
+        whole_words, sep, _ = head.rpartition(' ')
+        if sep:
+            head = whole_words
+    return head.rstrip() + '...'
 
 
 # Pseudo-tool syntax a model sometimes writes into reply text instead
