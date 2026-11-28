@@ -95,6 +95,7 @@ class LlmJob:
     tools: list | None = None
     rounds: int = 0     # observation-tool follow-ups so far
     retries: int = 0    # re-asks after a garbled text reply
+    walk_id: int = 0
 
 
 @dataclass
@@ -113,6 +114,7 @@ class LlmResult:
     rounds: int = 0
     retries: int = 0
     error: str = ''
+    walk_id: int = 0
 
 
 @dataclass
@@ -125,6 +127,17 @@ class DialogSession:
     attempts: int = 0
     steps: int = 0
     error: str = ''
+
+
+@dataclass
+class WalkTurn:
+    id: int
+    request: LlmResult
+    client: GameClient
+    started: str = ''
+    outcome: str = ''
+    path_callback: object = None
+    dispatched: bool = False
 
 
 class NpcBot:
@@ -213,6 +226,8 @@ class NpcBot:
             daemon=True)
 
         self.client: GameClient | None = None
+        self._walk_turn: WalkTurn | None = None
+        self._walk_sequence = 0
         self._dialog: DialogSession | None = None
         self._dialog_sequence = 0
         self._combat_sequence = 0
@@ -250,6 +265,20 @@ class NpcBot:
         if client is not None:
             self._record_combat_event(client, etype, data)
             self._record_dialog_event(etype, data)
+        walk = self._walk_turn
+        if walk and client is not None:
+            if etype in ('map_change', 'map_server_change'):
+                if walk.dispatched:
+                    self._walk_turn = None
+                else:
+                    walk.outcome = ('Map changed during the walk; the previous '
+                                    'map route ended.')
+            elif (etype == 'being_remove' and data.reason == 1
+                  and data.block_id == client.account_id):
+                if walk.dispatched:
+                    self._walk_turn = None
+                else:
+                    walk.outcome = 'The walk ended because you died.'
         if etype == 'whisper' and self.cfg['reply_to_whispers']:
             self._queue_text(f'w:{data.sender}', 'whisper',
                              data.sender, data.message)
@@ -364,6 +393,8 @@ class NpcBot:
 
     def _start_dialog(self, args, res: LlmResult) -> str:
         client = self.client
+        if self._walk_turn and not self._walk_turn.outcome:
+            return 'Error: wait for the current walk to finish before opening dialog'
         if self._dialog or client.npc_dialog_open:
             return 'Error: an NPC interaction is already active'
         if client._auto_attack_target or client._hunt_type:
@@ -550,6 +581,59 @@ class NpcBot:
         self._llm_pending += 1
         (self._slow_jobs if slow else self._jobs).put(job)
 
+    def _execute_walk(self, name, args, res, remember) -> str:
+        client = self.client
+        self._walk_sequence += 1
+        walk = WalkTurn(self._walk_sequence, res, client)
+
+        def notify(outcome):
+            if self.client is client and not walk.outcome:
+                walk.outcome = outcome
+                log.info('%s', outcome)
+
+        result = run_tool(client, name, args, channel=res.channel,
+                          sender=res.sender, cfg=self.cfg,
+                          remember=remember, notify=notify)
+        # Immediate outcomes already go through the normal tool-result path.
+        if (not walk.outcome
+                and not result.startswith(('Error', 'BLOCKED', 'Already'))
+                and getattr(client, '_path_callback', None) is not None):
+            walk.started = result
+            walk.path_callback = client._path_callback
+            self._walk_turn = walk
+        return result
+
+    def _dispatch_walk_result(self) -> None:
+        walk = self._walk_turn
+        if walk is None or walk.dispatched:
+            return
+        if self.client is not walk.client:
+            self._walk_turn = None
+            return
+        if not walk.outcome:
+            if walk.client._path_callback is walk.path_callback:
+                return
+            walk.outcome = 'The walk was interrupted before arrival.'
+        res = walk.request
+        tools = [tool for tool in res.tools or []
+                 if tool['function']['name'] == 'npc'
+                 and walk.outcome.startswith('[Walk] Arrived')]
+        messages = build_messages(
+            self.system_prompt, [], res.sender, [res.user_text],
+            context=self._prompt_context(res.sender))
+        messages.append({'role': 'user', 'content':
+                         f'Your movement tool reported: {walk.started}\n'
+                         f'Game update: {walk.outcome}\n'
+                         'Continue the original request if the arrival lets '
+                         'you do so. Only open NPC dialog if requested. '
+                         'Do not start another walk.'})
+        walk.dispatched = True
+        self._afterthoughts.pop(res.key, None)
+        self._enqueue_job(LlmJob(
+            key=res.key, channel=res.channel, sender=res.sender,
+            user_text=res.user_text, messages=messages, kind='walk_result',
+            tools=tools or None, walk_id=walk.id))
+
     def _dispatch_pending(self) -> None:
         """Move debounced pending messages into the LLM job queue."""
         now = time.monotonic()
@@ -599,7 +683,7 @@ class NpcBot:
             user_text=job.user_text, reply=comp.content, kind=job.kind,
             tool_calls=comp.tool_calls, message=comp.message,
             messages=job.messages, tools=job.tools, rounds=job.rounds,
-            retries=job.retries, error=err)
+            retries=job.retries, error=err, walk_id=job.walk_id)
 
     def _llm_worker(self) -> None:
         """Serial worker: one HTTP request at a time off the game thread."""
@@ -776,6 +860,7 @@ class NpcBot:
                     'logging off', self._llm_errors)
         self._offline = True
         self._dialog = None
+        self._walk_turn = None
         self._next_probe = (time.monotonic()
                             + self.cfg['llm_probe_interval'])
         self.pending.clear()
@@ -831,6 +916,11 @@ class NpcBot:
             return
         if self._relogin:
             return
+        if res.kind == 'walk_result':
+            walk = self._walk_turn
+            if walk is None or walk.id != res.walk_id or not walk.dispatched:
+                return
+            self._walk_turn = None
         if res.kind == 'dialog':
             self._handle_dialog_result(res)
             return
@@ -859,6 +949,10 @@ class NpcBot:
             results: dict[str, str] = {}
             saw_query = False
             for i, tc in enumerate(res.tool_calls):
+                if res.kind == 'walk_result' and (
+                        tc.name != 'npc' or not res.tools):
+                    results[tc.id] = 'Error: tool not available after walking'
+                    continue
                 if i >= self.cfg['max_tool_calls']:
                     results[tc.id] = ('Error: skipped, too many tool '
                                       'calls in one turn')
@@ -872,7 +966,7 @@ class NpcBot:
                     results[tc.id] = f'Error: {tc.name} requires a direct reply'
                     continue
                 if tc.name in DIALOG_TOOLS:
-                    if (tc.name == 'npc' and res.kind == 'reply'
+                    if (tc.name == 'npc' and res.kind in ('reply', 'walk_result')
                             and any(t['function']['name'] == 'npc'
                                     for t in res.tools or [])):
                         result = self._start_dialog(tc.arguments, res)
@@ -881,6 +975,8 @@ class NpcBot:
                 elif self._dialog and tc.name in {
                         'walk', 'go_to_exit', 'pickup', 'attack', 'hunt'}:
                     result = 'Error: finish the NPC dialog before moving'
+                elif tc.name in ('walk', 'go_to_exit') and res.kind == 'reply':
+                    result = self._execute_walk(tc.name, tc.arguments, res, remember)
                 else:
                     result = run_tool(self.client, tc.name, tc.arguments,
                                       channel=res.channel,
@@ -908,10 +1004,13 @@ class NpcBot:
             # The API requires a tool message for every call.
             silent = not spoken and not res.reply.strip()
             needs_grounding = not spoken and (
-                saw_query or (bool(failures) and res.kind == 'reply'))
+                saw_query or (bool(failures)
+                              and res.kind in ('reply', 'walk_result')))
             if ((needs_grounding or
-                 (silent and res.kind == 'reply' and not self._dialog))
+                 (silent and res.kind == 'reply' and not self._dialog
+                  and not (self._walk_turn and self._walk_turn.request is res)))
                     and res.message
+                    and res.kind != 'walk_result'
                     and res.rounds < self.cfg['tool_rounds']):
                 feedback = [{'role': 'tool', 'tool_call_id': tid,
                              'content': r} for tid, r in results.items()]
@@ -948,7 +1047,7 @@ class NpcBot:
             # tool calls. Re-ask once; if it fails again, speak the
             # prose and execute the verbs it wrote.
             parts = parse_pseudo_actions(res.reply)
-            if (parts is not None
+            if (parts is not None and res.kind != 'walk_result'
                     and res.retries < self.cfg['reply_retries']):
                 self._retry_job(res, f'Pseudo tool calls in {res.kind} '
                                 'reply, retrying')
@@ -987,12 +1086,16 @@ class NpcBot:
                             if self._send_reply(res.channel,
                                                 res.sender, line):
                                 spoken.append(line)
-                    elif (_TOOLS_AVAILABLE and not self._dialog
+                    elif (_TOOLS_AVAILABLE and res.kind != 'walk_result'
+                          and not self._dialog
                           and seg not in COMBAT_TOOLS | DIALOG_TOOLS):
-                        result = run_tool(
-                            self.client, seg, val,
-                            channel=res.channel, sender=res.sender,
-                            cfg=self.cfg, remember=remember)
+                        if seg == 'walk' and res.kind == 'reply':
+                            result = self._execute_walk(seg, val, res, remember)
+                        else:
+                            result = run_tool(
+                                self.client, seg, val,
+                                channel=res.channel, sender=res.sender,
+                                cfg=self.cfg, remember=remember)
                         log.info('Salvaged %s(%s): %s',
                                  seg, val, result)
                         if seg == 'say' and not result.startswith(
@@ -1001,7 +1104,7 @@ class NpcBot:
                                                       '')))
 
         if not spoken and not res.tool_calls:
-            if (not res.reply.strip() and not res.error
+            if (res.kind != 'walk_result' and not res.reply.strip() and not res.error
                     and res.retries < self.cfg['reply_retries']):
                 self._retry_job(res, f'Empty {res.kind} reply, retrying')
             return
@@ -1023,7 +1126,8 @@ class NpcBot:
                             'content': ' '.join(spoken)})
         self.histories[res.key] = trim_history(
             history, self.cfg['history_length'])
-        if res.kind == 'reply' and self.llm_slow is not None:
+        if (res.kind == 'reply' and self.llm_slow is not None
+                and not (self._walk_turn and self._walk_turn.request is res)):
             self._afterthoughts[res.key] = (
                 time.monotonic() + self.cfg['afterthought_delay'])
 
@@ -1038,7 +1142,7 @@ class NpcBot:
 
     def _maybe_wander(self) -> None:
         """Take a short random walk near the login position."""
-        if not self.cfg['wander'] or self.home is None:
+        if not self.cfg['wander'] or self.home is None or self._walk_turn:
             return
         client = self.client
         if time.monotonic() < self.next_wander_at:
@@ -1079,6 +1183,7 @@ class NpcBot:
         if ok:
             self._relogin = False
             self._dialog = None
+            self._walk_turn = None
             self._reset_combat_summary()
             if _TOOLS_AVAILABLE:
                 self._combat_beings.update(
@@ -1183,6 +1288,7 @@ class NpcBot:
                     run_auto_behaviors(client, tick_count)
             self._maybe_wander()
             client._advance_path()
+            self._dispatch_walk_result()
             client.send_ping()
             tick_count += 1
             if tick_count % 25 == 0 and any(

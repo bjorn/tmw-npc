@@ -201,7 +201,7 @@ def build_tool_specs(allow: list[str] | None,
     return out
 
 
-def _walk_to_npc(client, name) -> str:
+def _walk_to_npc(client, name, notify=None) -> str:
     if not isinstance(name, str) or not name.strip():
         return 'Error: npc_name must be a nonempty string'
     matches = [b for b in client.beings.values() if is_npc(b)
@@ -230,12 +230,23 @@ def _walk_to_npc(client, name) -> str:
     if not routes:
         return f'Error: no reachable unoccupied tile next to {npc.name}'
     _, x, y = min(routes)
-    client.walk_path(x, y, avoid_warps=True)
+    outcome = None
+
+    def on_walk_done(success, x, y):
+        nonlocal outcome
+        outcome = success
+        if notify is not None:
+            status = 'Arrived at' if success else 'Failed to reach'
+            notify(f'[Walk] {status} ({x},{y})')
+
+    client.walk_path(x, y, callback=on_walk_done, avoid_warps=True)
+    if outcome is False:
+        return f'Error: no walkable route next to {npc.name}'
     return f'Walking next to {npc.name} at ({x}, {y})'
 
 
 def run_tool(client, name: str, args: dict, *, channel: str,
-             sender: str, cfg: dict, remember=None) -> str:
+             sender: str, cfg: dict, remember=None, notify=None) -> str:
     """Execute one model-requested tool call. Returns a result string.
 
     ``remember`` is a callable(fact, about) -> str for the memory store.
@@ -295,7 +306,7 @@ def run_tool(client, name: str, args: dict, *, channel: str,
             if 'go_to_exit' not in _SPECS:
                 return 'Error: walking by NPC name requires a newer tmw-mcp'
             try:
-                return _walk_to_npc(client, args['npc_name'])
+                return _walk_to_npc(client, args['npc_name'], notify)
             except OSError as e:
                 return f'Error: walk failed: {e}'
         if any(type(args.get(k)) is not int or not 0 <= args[k] < 1024
@@ -362,7 +373,9 @@ def run_tool(client, name: str, args: dict, *, channel: str,
 
     try:
         was_attacking = name == 'stop_attack' and client._auto_attack_target
-        result = execute_tool_command(client, cmd, args)
+        result = (execute_tool_command(client, cmd, args, notify=notify)
+                  if notify is not None
+                  else execute_tool_command(client, cmd, args))
         if was_attacking:
             # A stand request also cancels the server's continuous attack.
             client.stand()

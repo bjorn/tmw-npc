@@ -84,6 +84,9 @@ See `npc-config.example.json` for every option. Highlights:
   walks split into shorter segments by tmw-mcp. With a game client
   that supports warp-aware walking, pass `npc_name` instead of `x`
   and `y` to walk to a reachable tile next to a visible NPC.
+  For requested walks, arrival or failure triggers one follow-up
+  with the original request, so the bot can open a requested NPC
+  dialog after arriving.
   Needs tmw-mcp 0.1.4 or newer (for `tmw_mcp.commands`).
 - `reachable_exits` lists warp tiles reachable on the current map,
   with labels, destination maps, and arrival coordinates when the

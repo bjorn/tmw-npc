@@ -378,6 +378,8 @@ class HandleResultTest(unittest.TestCase):
         bot.memory = None
         bot.password = None
         bot.client = StubClient()
+        bot._walk_turn = None
+        bot._walk_sequence = 0
         bot._dialog = None
         bot._dialog_sequence = 0
         bot.tools = build_tool_specs(None)
@@ -413,6 +415,68 @@ class HandleResultTest(unittest.TestCase):
         )
         base.update(kw)
         return LlmResult(**base)
+
+    def _begin_walk(self, bot):
+        bot.system_prompt = 'You are Npc.'
+        bot.client = GameClient()
+        bot.client.map_conn = SimpleNamespace(send_packet=lambda packet: None)
+        bot.client.player.map_name = 'test'
+        res = self._text_result(
+            reply='', user_text='Walk over and talk to Sorfina', tools=bot.tools,
+            tool_calls=[ToolCall(id='walk', name='walk',
+                                 arguments={'x': 1, 'y': 0})])
+        with patch('tmw_mcp.commands.load_collision', return_value=None), \
+                patch('tmw_mcp.maps.load_collision', return_value=None):
+            bot._handle_result(res)
+        bot._dispatch_walk_result()
+        self.assertTrue(bot._jobs.empty())
+
+    def test_walk_arrival_notifies_model_once_and_allows_npc_dialog(self):
+        bot = self._bot()
+        self._begin_walk(bot)
+        npc_id = 110000001
+        client = bot.client
+        client.beings[npc_id] = SimpleNamespace(
+            block_id=npc_id, species=154, max_hp=0, name='Sorfina', x=2, y=0)
+        client.player.x = 1
+        client._walk_response_received = True
+        client._walk_arrival = 0
+        client._advance_path()
+        bot._dispatch_walk_result()
+        job = bot._jobs.get_nowait()
+        self.assertEqual(job.kind, 'walk_result')
+        self.assertIn('Walk over and talk to Sorfina', job.messages[-2]['content'])
+        self.assertIn('Arrived at (1,0)', job.messages[-1]['content'])
+        self.assertEqual([t['function']['name'] for t in job.tools], ['npc'])
+        bot._dispatch_walk_result()
+        self.assertTrue(bot._jobs.empty())
+        bot._handle_result(self._text_result(
+            kind=job.kind, walk_id=job.walk_id, tools=job.tools,
+            user_text=job.user_text, reply='', tool_calls=[
+                ToolCall(id='npc', name='npc', arguments={'npc_id': npc_id})]))
+        self.assertEqual(bot._dialog.npc_id, npc_id)
+
+    def test_walk_failure_notifies_model_without_action_tools(self):
+        bot = self._bot()
+        self._begin_walk(bot)
+        bot.client._walk_sent_at = 0
+        bot.client._advance_path()
+        bot._dispatch_walk_result()
+        job = bot._jobs.get_nowait()
+        self.assertIn('Failed to reach (1,0)', job.messages[-1]['content'])
+        self.assertIsNone(job.tools)
+
+    def test_replaced_walk_invalidates_queued_continuation(self):
+        bot = self._bot()
+        self._begin_walk(bot)
+        bot.client._cancel_path()
+        bot._dispatch_walk_result()
+        old = bot._jobs.get_nowait()
+        self.assertIn('interrupted', old.messages[-1]['content'])
+        self._begin_walk(bot)
+        bot._handle_result(self._text_result(
+            kind=old.kind, walk_id=old.walk_id, reply='Stale reply'))
+        self.assertFalse(bot._walk_turn.dispatched)
 
     def _open_menu(self):
         bot = self._bot()
