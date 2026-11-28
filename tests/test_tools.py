@@ -15,8 +15,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from tmw_mcp.commands import TOOL_SPECS
 from tmw_mcp.game import GameClient
 from tmw_mcp.maps import CollisionMap
-from tmw_mcp.packets import (NpcChoice, NpcClose, build_npc_click,
-                             build_npc_close, build_npc_menu_choice)
+from tmw_mcp.packets import (InventoryAdd, NpcChoice, NpcClose, NpcMessage,
+                             build_npc_click, build_npc_close,
+                             build_npc_menu_choice)
 
 from tmw_npc.chatlogic import build_mention_pattern
 from tmw_npc.llm import LlmError, ToolCall, parse_completion
@@ -387,6 +388,7 @@ class HandleResultTest(unittest.TestCase):
         bot._reset_combat_summary()
         bot.llm_slow = None
         bot.histories = {}
+        bot._recent_events = deque(maxlen=24)
         bot._ambient = deque(maxlen=8)
         bot.mention = build_mention_pattern('Npc')
         bot.ignored = {'npc'}
@@ -447,6 +449,7 @@ class HandleResultTest(unittest.TestCase):
         self.assertEqual(job.kind, 'walk_result')
         self.assertIn('Walk over and talk to Sorfina', job.messages[-2]['content'])
         self.assertIn('Arrived at (1,0)', job.messages[-1]['content'])
+        self.assertIn('Outcome: [Walk] Arrived at (1,0)', job.messages[0]['content'])
         self.assertIn('call `npc`', job.messages[-1]['content'])
         self.assertIn('never to the NPC', job.messages[-1]['content'])
         self.assertIn('Sorfina', job.messages[0]['content'])
@@ -487,17 +490,31 @@ class HandleResultTest(unittest.TestCase):
         packets = []
         client.map_conn = SimpleNamespace(send_packet=packets.append)
         npc_id = 110000001
-        client.beings[npc_id] = SimpleNamespace(block_id=npc_id, species=100,
-                                               max_hp=0)
+        client.beings[npc_id] = SimpleNamespace(
+            block_id=npc_id, name='Guide', species=100, max_hp=0, x=1, y=0)
         bot._handle_result(self._text_result(
             reply='', user_text='Ask about the cave', tools=bot.tools,
             tool_calls=[ToolCall(id='open', name='npc',
                                  arguments={'npc_id': npc_id})]))
         self.assertEqual(packets, [build_npc_click(npc_id)])
-        client.npc_dialog.append('Where would you like to go?')
+        bot.handle_event(*client._handle_packet(NpcMessage(
+            npc_id=npc_id, message='Where would you like to go?')))
         bot.handle_event(*client._handle_packet(NpcChoice(
             npc_id=npc_id, choices=['Cave', 'Town'])))
         return bot, packets, npc_id
+
+    def test_inventory_timeline_records_confirmed_delta_only(self):
+        bot, _, _ = self._open_menu()
+        with patch('tmw_npc.npc.item_name', return_value='Cotton Cloth'):
+            for amount, failure in ((5, 0), (2, 0), (3, 1)):
+                packet = InventoryAdd(index=2, name_id=999, amount=amount,
+                                      pickup_fail=failure)
+                bot.handle_event(*bot.client._handle_packet(packet))
+            context = bot._prompt_context('Alice')
+        self.assertIn('You received 2 x Cotton Cloth.', context)
+        self.assertNotIn('You received 7 x Cotton Cloth.', context)
+        self.assertNotIn('You received 3 x Cotton Cloth.', context)
+        self.assertEqual(bot.client.inventory[2].amount, 7)
 
     def _dialog_reply(self, bot, job, *calls):
         bot._results.put(self._text_result(
@@ -526,6 +543,8 @@ class HandleResultTest(unittest.TestCase):
         close = bot._jobs.get_nowait()
         self.assertIn('`npc_close` with arguments {}',
                       close.messages[0]['content'])
+        self.assertIn('Earlier selections in this dialog: option 1: Cave',
+                      close.messages[-1]['content'])
         bot._handle_result(self._text_result(
             key=choice.key, kind='dialog', tool_calls=[tool]))
         self.assertEqual(len(packets), 2)
@@ -534,6 +553,11 @@ class HandleResultTest(unittest.TestCase):
         self.assertEqual(packets[-1], build_npc_close(npc_id))
         self.assertIsNone(bot._dialog)
         self.assertFalse(bot.client.npc_dialog_open)
+        context = bot._prompt_context('Bob')
+        self.assertIn('Guide said: Where would you like to go?', context)
+        self.assertIn('Guide offered: 1. Cave | 2. Town', context)
+        self.assertIn('With Guide, you selected option 1: Cave', context)
+        self.assertIn('You closed the dialog with Guide.', context)
 
     def test_dialog_retries_invalid_choice_then_cancels_after_three(self):
         with patch('tmw_npc.npc.time.monotonic', return_value=0) as clock:

@@ -98,6 +98,9 @@ See `npc-config.example.json` for every option. Highlights:
   invalid response or missing tool call is retried after three seconds.
   After three failed attempts at the same step, it cancels the menu or
   reconnects if there is no safe cancel. Shops are not supported.
+  A rolling in-memory timeline gives later chat turns the NPC's
+  recent lines, numbered menu options, and the labels of selected
+  answers, along with received items, walk outcomes, and other game events.
 - `attack`, `hunt`, and `stop_attack` are available in direct replies by
   default. `attack` only accepts visible monsters. Once a minute, if
   there was combat activity, the model gets a private summary of damage
