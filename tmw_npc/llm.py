@@ -9,11 +9,31 @@ for example the Hetzner inference API at
 
 import json
 import logging
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 
 log = logging.getLogger(__name__)
+RETRY_DELAYS = (1, 3)
+MAX_RETRY_AFTER = 10
+
+
+def _retry_delay(value: str | None, default: int) -> float:
+    if value is not None:
+        try:
+            return max(default, int(value))
+        except ValueError:
+            try:
+                when = parsedate_to_datetime(value)
+                if when.tzinfo is None:
+                    when = when.replace(tzinfo=timezone.utc)
+                return max(default, when.timestamp() - time.time())
+            except (ValueError, OverflowError, OSError):
+                pass
+    return default
 
 
 class LlmError(Exception):
@@ -103,19 +123,30 @@ class ChatClient:
             },
             method='POST',
         )
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                data = json.loads(resp.read())
-        except urllib.error.HTTPError as e:
-            snippet = ''
+        for attempt in range(len(RETRY_DELAYS) + 1):
             try:
-                snippet = e.read()[:200].decode('utf-8', errors='replace')
-            except Exception:
-                pass
-            raise LlmError(f'HTTP {e.code} from LLM endpoint: {snippet}')
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
-            raise LlmError(f'LLM request failed: {e}')
-        except json.JSONDecodeError as e:
-            raise LlmError(f'LLM returned invalid JSON: {e}')
-
-        return parse_completion(data)
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    data = json.loads(resp.read())
+            except urllib.error.HTTPError as e:
+                with e:
+                    delay = None
+                    if e.code == 503 and attempt < len(RETRY_DELAYS):
+                        retry_after = e.headers.get('Retry-After') if e.headers else None
+                        wait = _retry_delay(retry_after, RETRY_DELAYS[attempt])
+                        if wait <= MAX_RETRY_AFTER:
+                            delay = wait
+                    if delay is None:
+                        try:
+                            snippet = e.read(200).decode('utf-8', errors='replace')
+                        except Exception:
+                            snippet = ''
+                        raise LlmError(f'HTTP {e.code} from LLM endpoint: {snippet}') from e
+                log.info('LLM HTTP 503, retrying in %.1fs (%d/%d)',
+                         delay, attempt + 1, len(RETRY_DELAYS))
+                time.sleep(delay)
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                raise LlmError(f'LLM request failed: {e}') from e
+            except json.JSONDecodeError as e:
+                raise LlmError(f'LLM returned invalid JSON: {e}') from e
+            else:
+                return parse_completion(data)

@@ -1,10 +1,13 @@
 """Unit tests for the network-free parts of tmw_npc."""
 
+import io
 import json
 import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import call, patch
+from urllib.error import HTTPError
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -20,7 +23,50 @@ from tmw_npc.chatlogic import (
     trim_history,
 )
 from tmw_npc.config import DEFAULTS, load_config
+from tmw_npc.llm import ChatClient, LlmError
 from tmw_npc.ratelimit import RateLimiter
+
+
+class ChatClientTest(unittest.TestCase):
+    def setUp(self):
+        self.client = ChatClient('https://example.com', 'test', 'token')
+
+    def http_error(self, status, headers=None):
+        return HTTPError(self.client.endpoint, status, 'error', headers,
+                         io.BytesIO(b'upstream call failed'))
+
+    @patch('tmw_npc.llm.time.sleep')
+    @patch('tmw_npc.llm.urllib.request.urlopen')
+    def test_retries_503_then_returns_completion(self, urlopen, sleep):
+        urlopen.side_effect = [
+            self.http_error(503),
+            self.http_error(503, {'Retry-After': '5'}),
+            io.BytesIO(b'{"choices":[{"message":{"content":"hi"}}]}'),
+        ]
+        self.assertEqual(self.client.complete([]).content, 'hi')
+        self.assertEqual(sleep.call_args_list, [call(1), call(5)])
+        self.assertEqual(urlopen.call_count, 3)
+
+    @patch('tmw_npc.llm.time.sleep')
+    @patch('tmw_npc.llm.urllib.request.urlopen')
+    def test_stops_after_two_retries(self, urlopen, sleep):
+        urlopen.side_effect = [self.http_error(503) for _ in range(3)]
+        with self.assertRaisesRegex(LlmError, 'HTTP 503.*upstream call failed'):
+            self.client.complete([])
+        self.assertEqual(sleep.call_args_list, [call(1), call(3)])
+        self.assertEqual(urlopen.call_count, 3)
+
+    @patch('tmw_npc.llm.time.sleep')
+    @patch('tmw_npc.llm.urllib.request.urlopen')
+    def test_skips_non_503_and_excessive_retry_after(self, urlopen, sleep):
+        for status, headers in ((401, None), (503, {'Retry-After': '60'})):
+            with self.subTest(status=status):
+                urlopen.reset_mock()
+                urlopen.side_effect = self.http_error(status, headers)
+                with self.assertRaisesRegex(LlmError, f'HTTP {status}'):
+                    self.client.complete([])
+                urlopen.assert_called_once()
+                sleep.assert_not_called()
 
 
 class FakeClock:
