@@ -147,10 +147,10 @@ class WalkTurn:
     id: int
     request: LlmResult
     client: GameClient
-    started: str = ''
     outcome: str = ''
     path_callback: object = None
     dispatched: bool = False
+    npc_name: str = ''
 
 
 class NpcBot:
@@ -680,7 +680,7 @@ class NpcBot:
         if (not walk.outcome
                 and not result.startswith(('Error', 'BLOCKED', 'Already'))
                 and getattr(client, '_path_callback', None) is not None):
-            walk.started = result
+            walk.npc_name = args.get('npc_name', '').strip()
             walk.path_callback = client._path_callback
             self._walk_turn = walk
         return result
@@ -696,24 +696,37 @@ class NpcBot:
             if walk.client._path_callback is walk.path_callback:
                 return
             walk.outcome = 'The walk was interrupted before arrival.'
-        self._record_recent_event(f'{walk.started}. Outcome: {walk.outcome}')
+        arrived = walk.outcome.startswith('[Walk] Arrived at ')
+        if arrived:
+            coords = walk.outcome.removeprefix('[Walk] Arrived at ')
+            dest = f'{walk.npc_name} {coords}' if walk.npc_name else coords
+            update = f'You arrived at {dest}.'
+        elif walk.outcome.startswith('[Walk] Failed to reach '):
+            coords = walk.outcome.removeprefix('[Walk] Failed to reach ')
+            update = f'You could not reach {coords}.'
+        else:
+            update = walk.outcome
+        self._record_recent_event(update)
         res = walk.request
         tools = [tool for tool in res.tools or []
-                 if tool['function']['name'] == 'npc'
-                 and walk.outcome.startswith('[Walk] Arrived')]
+                 if tool['function']['name'] == 'npc' and arrived]
         next_step = (
-            'If the original request asks you to talk to an NPC, call `npc` '
+            'If the previous request still calls for talking to an NPC, call `npc` '
             'with arguments {"npc_id": ID}, replacing ID with that NPC\'s '
             'block ID from the nearby NPC list. Normal reply text goes to '
             'the requesting player, never to the NPC. Do not roleplay NPC dialog.'
             if tools else 'Report the walk outcome to the requesting player.')
-        messages = build_messages(
-            self.system_prompt, [], res.sender, [res.user_text],
-            context=self._prompt_context(res.sender, res.channel))
-        messages.append({'role': 'user', 'content':
-                         f'Your movement tool reported: {walk.started}\n'
-                         f'Game update: {walk.outcome}\n'
-                         f'{next_step} Do not start another walk.'})
+        context = self._prompt_context(res.sender, res.channel)
+        messages = [
+            {'role': 'system', 'content':
+             f'{self.system_prompt}\n\n{context}\n\n'
+             'This is a movement update, not a new player request. '
+             'Do not repeat the walk. '
+             f'{next_step}\n'
+             f'Previous request from {res.sender} (movement already attempted): '
+             f'{res.user_text}'},
+            {'role': 'user', 'content': update},
+        ]
         walk.dispatched = True
         self._afterthoughts.pop(res.key, None)
         self._enqueue_job(LlmJob(

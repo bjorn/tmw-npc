@@ -447,11 +447,12 @@ class HandleResultTest(unittest.TestCase):
         bot._dispatch_walk_result()
         job = bot._jobs.get_nowait()
         self.assertEqual(job.kind, 'walk_result')
-        self.assertIn('Walk over and talk to Sorfina', job.messages[-2]['content'])
-        self.assertIn('Arrived at (1,0)', job.messages[-1]['content'])
-        self.assertIn('Outcome: [Walk] Arrived at (1,0)', job.messages[0]['content'])
-        self.assertIn('call `npc`', job.messages[-1]['content'])
-        self.assertIn('never to the NPC', job.messages[-1]['content'])
+        self.assertEqual(job.messages[-1],
+                         {'role': 'user', 'content': 'You arrived at (1,0).'})
+        self.assertIn('movement already attempted', job.messages[0]['content'])
+        self.assertIn('Walk over and talk to Sorfina', job.messages[0]['content'])
+        self.assertIn('- You arrived at (1,0).', job.messages[0]['content'])
+        self.assertIn('call `npc`', job.messages[0]['content'])
         self.assertIn('Sorfina', job.messages[0]['content'])
         self.assertEqual([t['function']['name'] for t in job.tools], ['npc'])
         bot._dispatch_walk_result()
@@ -469,7 +470,7 @@ class HandleResultTest(unittest.TestCase):
         bot.client._advance_path()
         bot._dispatch_walk_result()
         job = bot._jobs.get_nowait()
-        self.assertIn('Failed to reach (1,0)', job.messages[-1]['content'])
+        self.assertEqual(job.messages[-1]['content'], 'You could not reach (1,0).')
         self.assertIsNone(job.tools)
 
     def test_server_dialog_takes_over_requested_walk(self):
