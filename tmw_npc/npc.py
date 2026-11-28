@@ -152,7 +152,7 @@ class WalkTurn:
     outcome: str = ''
     path_callback: object = None
     dispatched: bool = False
-    npc_name: str = ''
+    target_name: str = ''
     deferred_dialog: tuple[int, LlmResult] | None = None
 
 
@@ -488,7 +488,7 @@ class NpcBot:
         # can report failure but cannot launch another approach.
         tools = [t for t in res.tools or []
                  if res.kind == 'reply' and t['function']['name'] == 'walk']
-        instruction = (f'If continuing the request, use walk with npc_name '
+        instruction = (f'If continuing the request, use walk with name '
                        f'{dialog.label!r} to approach. Do not click again yet.'
                        if tools else 'Report the range failure; do not retry.')
         self._enqueue_job(LlmJob(
@@ -746,7 +746,8 @@ class NpcBot:
         if (not walk.outcome
                 and not result.startswith(('Error', 'BLOCKED', 'Already'))
                 and getattr(client, '_path_callback', None) is not None):
-            walk.npc_name = args.get('npc_name', '').strip()
+            if name == 'walk':
+                walk.target_name = args.get('name', args.get('npc_name', '')).strip()
             walk.path_callback = client._path_callback
             self._walk_turn = walk
         return result
@@ -765,8 +766,9 @@ class NpcBot:
         arrived = walk.outcome.startswith('[Walk] Arrived at ')
         if arrived:
             coords = walk.outcome.removeprefix('[Walk] Arrived at ')
-            dest = f'{walk.npc_name} {coords}' if walk.npc_name else coords
-            update = f'You arrived at {dest}.'
+            update = f'You arrived at {coords}.'
+            if walk.target_name:
+                update += f' The walk target was {walk.target_name}.'
         elif walk.outcome.startswith('[Walk] Failed to reach '):
             coords = walk.outcome.removeprefix('[Walk] Failed to reach ')
             update = f'You could not reach {coords}.'

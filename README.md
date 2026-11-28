@@ -82,8 +82,9 @@ See `npc-config.example.json` for every option. Highlights:
   `tool_allow` (null = the safe default set) picks which commands are
   exposed. `walk` uses the full requested destination, with long
   walks split into shorter segments by tmw-mcp. With a game client
-  that supports warp-aware walking, pass `npc_name` instead of `x`
-  and `y` to walk to a reachable tile next to a visible NPC.
+  that supports warp-aware walking, pass `name` instead of `x`
+  and `y` to walk to a reachable tile next to a visible player or NPC.
+  This is a one-time walk, not a follow command.
   For requested walks, arrival or failure triggers one follow-up
   with the original request, so the bot can open a requested NPC
   dialog after arriving.

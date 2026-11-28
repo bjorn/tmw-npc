@@ -256,6 +256,23 @@ class RunToolTest(unittest.TestCase):
         self.assertEqual(result, 'Walking next to Sorfina at (53, 51)')
         self.assertEqual(self.client.calls, [('walk', 53, 51, 'avoid_warps')])
 
+    @unittest.skipUnless('go_to_exit' in {s['name'] for s in TOOL_SPECS},
+                         'requires warp-aware walking in tmw-mcp')
+    def test_walk_by_name_approaches_player_or_npc(self):
+        cmap = CollisionMap('test', 56, 53, [[True] * 56 for _ in range(53)], [])
+        for block_id, name, species in ((101, 'Iziron', 0), (110000001, 'Sorfina', 154)):
+            with self.subTest(name=name):
+                self.client.beings = {
+                    block_id: SimpleNamespace(block_id=block_id, species=species,
+                                              max_hp=0, name=name, x=53, y=50),
+                }
+                self.client.calls.clear()
+                with patch('tmw_npc.tools.load_collision', return_value=cmap):
+                    result = run_tool(self.client, 'walk', {'name': name.lower()},
+                                      channel='public', sender='A', cfg=CFG)
+                self.assertEqual(result, f'Walking next to {name} at (52, 50)')
+                self.assertEqual(self.client.calls, [('walk', 52, 50, 'avoid_warps')])
+
     def test_walk_rejects_mixed_target_arguments(self):
         result = run_tool(self.client, 'walk', {'npc_name': 'Sorfina', 'x': 53},
                           channel='public', sender='A', cfg=CFG)

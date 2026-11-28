@@ -101,8 +101,8 @@ TOOL_USAGE_NOTE = (
     'every required '
     'argument; a call with missing arguments does nothing. To talk to a game '
     'NPC, use `npc` with its block ID. Your normal reply text only reaches '
-    'players. Use `npc_name` only for NPCs; to approach a player, use the '
-    'coordinates in the nearby beings list.')
+    'players. Use `walk` with `name` to approach a visible player or NPC. '
+    'If the player asks you to walk to them, use their character name.')
 
 TOOL_MEMORY_NOTE = (
     'Use the remember tool to store facts worth keeping about people '
@@ -123,13 +123,14 @@ def build_tool_specs(allow: list[str] | None,
         elif name == 'walk' and 'go_to_exit' in _SPECS:
             spec = dict(_SPECS['walk'],
                         description='Walk to coordinates (x, y), or pass '
-                                    'npc_name alone to walk next to a visible NPC.',
+                                    'name alone to walk next to a visible player or NPC. '
+                                    'This does not follow a moving target.',
                         parameters={
                             'type': 'object',
                             'properties': {
                                 **_SPECS['walk']['parameters']['properties'],
-                                'npc_name': {'type': 'string',
-                                             'description': 'Exact NPC name'},
+                                'name': {'type': 'string',
+                                         'description': 'Exact player or NPC name'},
                             },
                         })
         elif name == 'pickup':
@@ -205,34 +206,38 @@ def build_tool_specs(allow: list[str] | None,
     return out
 
 
-def _walk_to_npc(client, name, notify=None) -> str:
+def _walk_to_named_being(client, name, notify=None, *, npc_only=False) -> str:
     if not isinstance(name, str) or not name.strip():
-        return 'Error: npc_name must be a nonempty string'
-    matches = [b for b in client.beings.values() if is_npc(b)
+        return 'Error: walk name must be a nonempty string'
+    matches = [b for b in client.beings.values()
+               if b.block_id != client.account_id
+               and (is_npc(b) or (not npc_only and b.block_id < FIRST_NPC_BLOCK_ID))
                and b.name.casefold() == name.strip().casefold()]
     if len(matches) != 1:
-        return (f'Error: multiple visible NPCs named {name!r}; use coordinates'
-                if matches else f'Error: no visible NPC named {name!r}')
-    npc = matches[0]
+        if matches:
+            return f'Error: multiple visible targets named {name!r}; use coordinates'
+        entity = 'NPC' if npc_only else 'player or NPC'
+        return f'Error: no visible {entity} named {name!r}'
+    target = matches[0]
     p = client.player
     start = (p.x, p.y)
-    if abs(p.x - npc.x) + abs(p.y - npc.y) == 1:
-        return f'Already next to {npc.name} at {start}'
+    if abs(p.x - target.x) + abs(p.y - target.y) == 1:
+        return f'Already next to {target.name} at {start}'
     cmap = load_collision(p.map_name)
     if cmap is None:
         return f'Error: no collision data for {p.map_name}'
     occupied = {(b.x, b.y) for b in client.beings.values()
                 if b.block_id != client.account_id}
     routes = []
-    for x, y in ((npc.x - 1, npc.y), (npc.x + 1, npc.y),
-                 (npc.x, npc.y - 1), (npc.x, npc.y + 1)):
+    for x, y in ((target.x - 1, target.y), (target.x + 1, target.y),
+                 (target.x, target.y - 1), (target.x, target.y + 1)):
         if (x, y) in occupied or cmap.is_warp(x, y):
             continue
         path = cmap.find_path(*start, x, y, avoid_warps=True)
         if path is not None:
             routes.append((len(path), x, y))
     if not routes:
-        return f'Error: no reachable unoccupied tile next to {npc.name}'
+        return f'Error: no reachable unoccupied tile next to {target.name}'
     _, x, y = min(routes)
     outcome = None
 
@@ -245,8 +250,8 @@ def _walk_to_npc(client, name, notify=None) -> str:
 
     client.walk_path(x, y, callback=on_walk_done, avoid_warps=True)
     if outcome is False:
-        return f'Error: no walkable route next to {npc.name}'
-    return f'Walking next to {npc.name} at ({x}, {y})'
+        return f'Error: no walkable route next to {target.name}'
+    return f'Walking next to {target.name} at ({x}, {y})'
 
 
 def run_tool(client, name: str, args: dict, *, channel: str,
@@ -299,13 +304,15 @@ def run_tool(client, name: str, args: dict, *, channel: str,
         args = {'emote_id': emote_id}
         cmd = 'emote'
     elif name == 'walk':
-        if 'npc_name' in args:
-            if 'x' in args or 'y' in args:
-                return 'Error: pass npc_name or coordinates, not both'
+        if 'name' in args or 'npc_name' in args:
+            if 'x' in args or 'y' in args or {'name', 'npc_name'} <= args.keys():
+                return 'Error: pass one name or coordinates, not both'
             if 'go_to_exit' not in _SPECS:
-                return 'Error: walking by NPC name requires a newer tmw-mcp'
+                return 'Error: walking by name requires a newer tmw-mcp'
             try:
-                return _walk_to_npc(client, args['npc_name'], notify)
+                return _walk_to_named_being(
+                    client, args.get('name', args.get('npc_name')), notify,
+                    npc_only='npc_name' in args)
             except OSError as e:
                 return f'Error: walk failed: {e}'
         if any(type(args.get(k)) is not int or not 0 <= args[k] < 1024
