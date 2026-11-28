@@ -85,7 +85,6 @@ DEFAULTS: dict = {
     # uses the built-in safe default set.
     'use_tools': True,
     'tool_allow': None,
-    'walk_clamp_radius': 30.0,  # walk targets stay this close (tiles)
     'max_tool_calls': 6,        # tool calls executed per completion
     'tool_rounds': 1,         # follow-up calls for query tool results
     'reply_retries': 1,       # re-ask the model when a reply is garbled

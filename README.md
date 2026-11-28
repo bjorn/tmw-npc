@@ -80,8 +80,24 @@ See `npc-config.example.json` for every option. Highlights:
   tool calls dispatched onto tmw-mcp commands, so the character can
   speak, emote, sit, walk and more instead of only talking.
   `tool_allow` (null = the safe default set) picks which commands are
-  exposed; `walk_clamp_radius` bounds how far walk targets may be.
+  exposed. `walk` uses the full requested destination, with long
+  walks split into shorter segments by tmw-mcp.
   Needs tmw-mcp 0.1.4 or newer (for `tmw_mcp.commands`).
+- `reachable_exits` lists warp tiles reachable on the current map;
+  `go_to_exit` walks to one without crossing another warp. These tools
+  require a tmw-mcp build that includes them; version 0.1.4 does not.
+- `npc` opens dialog with a visible NPC during a direct reply. The bot
+  handles each new menu, Next, input, or Close prompt privately. An
+  invalid response or missing tool call is retried after three seconds.
+  After three failed attempts at the same step, it cancels the menu or
+  reconnects if there is no safe cancel. Shops are not supported.
+- `attack`, `hunt`, and `stop_attack` are available in direct replies by
+  default. `attack` only accepts visible monsters. Once a minute, if
+  there was combat activity, the model gets a private summary of damage
+  dealt and taken, current HP, and observed monster deaths. Taking
+  damage or landing a likely finishing blow brings the summary forward
+  to when both LLM workers are idle. The model can stop an ongoing
+  fight from that summary, but cannot start one.
 - `memory_file`, `memory_max_facts`: a JSON store the model writes to
   through a `remember` tool. Facts per player (and general notes) are
   injected back into that player's prompts, so the character

@@ -11,7 +11,6 @@
     "afterthought_timeout": 120,
     "use_tools": true,
     "tool_allow": null,
-    "walk_clamp_radius": 30,
     "max_tool_calls": 6,
     "tool_rounds": 1,
     "reply_retries": 1,

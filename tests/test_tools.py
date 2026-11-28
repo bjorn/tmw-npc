@@ -12,13 +12,20 @@ from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from tmw_mcp.commands import TOOL_SPECS
+from tmw_mcp.game import GameClient
+from tmw_mcp.maps import CollisionMap
+from tmw_mcp.packets import (NpcChoice, NpcClose, build_npc_click,
+                             build_npc_close, build_npc_menu_choice)
+
 from tmw_npc.chatlogic import build_mention_pattern
 from tmw_npc.llm import LlmError, ToolCall, parse_completion
 from tmw_npc.memory import Memory
-from tmw_npc.npc import LlmResult, NpcBot
+from tmw_npc.npc import LlmJob, LlmResult, NpcBot
 from tmw_npc.tools import (
     DEFAULT_TOOL_ALLOW,
     EMOTES,
+    EXIT_TOOLS,
     build_tool_specs,
     run_tool,
 )
@@ -40,7 +47,11 @@ class StubClient:
 
     def __init__(self):
         self.calls = []
-        self.player = SimpleNamespace(x=50, y=50, map_name='test')
+        self.account_id = 100
+        self.player = SimpleNamespace(x=50, y=50, map_name='test',
+                                      hp=50, max_hp=100)
+        self._auto_attack_target = 0
+        self._hunt_type = ''
         self.beings = {}
         self.floor_items = {}
         self.inventory = {}
@@ -73,8 +84,14 @@ class StubClient:
     def sit(self):
         self.calls.append(('sit',))
 
+    def stand(self):
+        self.calls.append(('stand',))
 
-CFG = {'address_in_public': True, 'walk_clamp_radius': 10,
+    def attack(self, target, continuous=False):
+        self.calls.append(('attack', target, continuous))
+
+
+CFG = {'address_in_public': True,
        'max_reply_chars': 50, 'char_name': 'Npc'}
 
 
@@ -117,7 +134,10 @@ class BuildToolSpecsTest(unittest.TestCase):
     def test_default_allow(self):
         specs = build_tool_specs(None)
         names = [s['function']['name'] for s in specs]
-        self.assertEqual(names, DEFAULT_TOOL_ALLOW)
+        available = {s['name'] for s in TOOL_SPECS}
+        unavailable = EXIT_TOOLS - available
+        self.assertEqual(names, [name for name in DEFAULT_TOOL_ALLOW
+                                 if name not in unavailable])
         for s in specs:
             self.assertEqual(s['type'], 'function')
             self.assertIn('description', s['function'])
@@ -142,8 +162,6 @@ class BuildToolSpecsTest(unittest.TestCase):
                          ['say'])
 
     def test_follow_not_exposed(self):
-        # follow needs tmw-mcp's auto-behavior tick, which this bot's
-        # game loop does not run.
         self.assertNotIn('follow', [s['function']['name']
                                     for s in build_tool_specs(None)])
 
@@ -151,6 +169,26 @@ class BuildToolSpecsTest(unittest.TestCase):
 class RunToolTest(unittest.TestCase):
     def setUp(self):
         self.client = StubClient()
+
+    def test_combat_tools_target_monsters_and_stop(self):
+        self.client.beings = {
+            7: SimpleNamespace(species=1002, max_hp=50),
+            8: SimpleNamespace(species=7, max_hp=50),
+        }
+        kwargs = dict(channel='public', sender='Alice', cfg=CFG)
+        for target in (True, 8, 9):
+            result = run_tool(self.client, 'attack', {'target_id': target},
+                              **kwargs)
+            self.assertTrue(result.startswith('Error'))
+        self.assertEqual(self.client.calls, [])
+        run_tool(self.client, 'hunt', {'monster_name': 'Bat'}, **kwargs)
+        self.assertEqual(self.client._hunt_type, 'Bat')
+        run_tool(self.client, 'attack', {'target_id': 7}, **kwargs)
+        self.assertEqual(self.client._auto_attack_target, 7)
+        run_tool(self.client, 'stop_attack', {}, **kwargs)
+        self.assertEqual(self.client.calls, [('attack', 7, True), ('stand',)])
+        self.assertEqual(self.client._hunt_type, '')
+        self.assertEqual(self.client._auto_attack_target, 0)
 
     def test_say_public_prefixes_sender(self):
         result = run_tool(self.client, 'say', {'message': 'hi'},
@@ -191,10 +229,35 @@ class RunToolTest(unittest.TestCase):
         self.assertTrue(result.startswith('Error'))
         self.assertEqual(self.client.calls, [])
 
-    def test_walk_clamped(self):
-        run_tool(self.client, 'walk', {'x': 999, 'y': -999},
-                 channel='public', sender='A', cfg=CFG)
-        self.assertEqual(self.client.calls, [('walk', 60, 40)])
+    def test_walk_preserves_far_destination(self):
+        with patch('tmw_mcp.commands.load_collision', return_value=object()):
+            run_tool(self.client, 'walk', {'x': 120, 'y': 90},
+                     channel='public', sender='A', cfg=CFG)
+        self.assertEqual(self.client.calls, [('walk', 120, 90)])
+
+    def test_exit_tools_follow_custom_allowlist(self):
+        for name in EXIT_TOOLS:
+            result = run_tool(self.client, name, {}, channel='public',
+                              sender='A', cfg={**CFG, 'tool_allow': ['map']})
+            self.assertEqual(result, f'Error: {name} is disabled')
+
+    @unittest.skipUnless(EXIT_TOOLS <= {s['name'] for s in TOOL_SPECS},
+                         'requires tmw-mcp with exit tools')
+    def test_can_walk_to_an_exit_returned_by_shared_tools(self):
+        client = GameClient()
+        client.player.map_name = 'test'
+        cmap = CollisionMap('test', 42, 1, [[True] * 42], [(41, 0, 1, 1)])
+        with patch('tmw_mcp.commands.load_collision', return_value=cmap), \
+                patch('tmw_mcp.maps.load_collision', return_value=cmap), \
+                patch.object(client, '_walk_step') as step:
+            exits = run_tool(client, 'reachable_exits', {}, channel='public',
+                             sender='A', cfg=CFG)
+            self.assertIn('(41, 0): 41 steps', exits)
+            result = run_tool(client, 'go_to_exit', {'x': 41, 'y': 0},
+                              channel='public', sender='A', cfg=CFG)
+            self.assertTrue(result.startswith('Walking to exit'))
+            step.assert_called_once_with(20, 0)
+            self.assertEqual(client._path_queue, [(40, 0), (41, 0)])
 
     def test_pickup_by_name(self):
         self.client.floor_items = {
@@ -289,6 +352,11 @@ class HandleResultTest(unittest.TestCase):
         bot.memory = None
         bot.password = None
         bot.client = StubClient()
+        bot._dialog = None
+        bot._dialog_sequence = 0
+        bot.tools = build_tool_specs(None)
+        bot._combat_sequence = 0
+        bot._reset_combat_summary()
         bot.llm_slow = None
         bot.histories = {}
         bot._ambient = deque(maxlen=8)
@@ -305,6 +373,8 @@ class HandleResultTest(unittest.TestCase):
         bot._afterthoughts = {}
         bot._jobs = queue.Queue()
         bot._slow_jobs = queue.Queue()
+        bot._results = queue.Queue()
+        bot._llm_pending = 0
         return bot
 
     def _text_result(self, reply='emote(speech) say Born in 1981.',
@@ -317,6 +387,98 @@ class HandleResultTest(unittest.TestCase):
         )
         base.update(kw)
         return LlmResult(**base)
+
+    def _open_menu(self):
+        bot = self._bot()
+        client = bot.client = GameClient()
+        packets = []
+        client.map_conn = SimpleNamespace(send_packet=packets.append)
+        npc_id = 110000001
+        client.beings[npc_id] = SimpleNamespace(species=100, max_hp=0)
+        bot._handle_result(self._text_result(
+            reply='', user_text='Ask about the cave', tools=bot.tools,
+            tool_calls=[ToolCall(id='open', name='npc',
+                                 arguments={'npc_id': npc_id})]))
+        self.assertEqual(packets, [build_npc_click(npc_id)])
+        client.npc_dialog.append('Where would you like to go?')
+        bot.handle_event(*client._handle_packet(NpcChoice(
+            npc_id=npc_id, choices=['Cave', 'Town'])))
+        return bot, packets, npc_id
+
+    def _dialog_reply(self, bot, job, *calls):
+        bot._results.put(self._text_result(
+            key=job.key, kind='dialog', reply='', tool_calls=list(calls)))
+        bot._drain_results()
+
+    def test_dialog_follows_choice_then_closes_and_ignores_stale_result(self):
+        bot, packets, npc_id = self._open_menu()
+        bot._dispatch_dialog()
+        choice = bot._jobs.get_nowait()
+        self.assertIn('Ask about the cave', choice.messages[-1]['content'])
+        self.assertIn('1. Cave', choice.messages[-1]['content'])
+        self.assertIn('`npc_choose` with arguments {"choice": 1}',
+                      choice.messages[0]['content'])
+        self.assertIn('valid choice numbers are: 1, 2',
+                      choice.messages[0]['content'])
+        self.assertEqual([t['function']['name'] for t in choice.tools],
+                         ['npc_choose'])
+        tool = ToolCall(id='choice', name='npc_choose', arguments={'choice': 1})
+        self._dialog_reply(bot, choice, tool)
+        self.assertEqual(packets[-1], build_npc_menu_choice(npc_id, 1))
+        bot.handle_event(*bot.client._handle_packet(NpcClose(npc_id=npc_id)))
+        bot._dispatch_dialog()
+        close = bot._jobs.get_nowait()
+        self.assertIn('`npc_close` with arguments {}',
+                      close.messages[0]['content'])
+        bot._handle_result(self._text_result(
+            key=choice.key, kind='dialog', tool_calls=[tool]))
+        self.assertEqual(len(packets), 2)
+        self._dialog_reply(bot, close, ToolCall(
+            id='close', name='npc_close', arguments={}))
+        self.assertEqual(packets[-1], build_npc_close(npc_id))
+        self.assertIsNone(bot._dialog)
+        self.assertFalse(bot.client.npc_dialog_open)
+
+    def test_dialog_retries_invalid_choice_then_cancels_after_three(self):
+        with patch('tmw_npc.npc.time.monotonic', return_value=0) as clock:
+            bot, packets, npc_id = self._open_menu()
+            for attempt in range(3):
+                clock.return_value = attempt * 3
+                bot._dispatch_dialog()
+                job = bot._jobs.get_nowait()
+                if attempt:
+                    self.assertIn('Choose a displayed option',
+                                  job.messages[-1]['content'])
+                    self.assertIn('valid choice numbers are: 1, 2',
+                                  job.messages[0]['content'])
+                self._dialog_reply(bot, job, ToolCall(
+                    id='bad', name='npc_choose', arguments={'choice': 99}))
+                bot._dispatch_dialog()
+                self.assertTrue(bot._jobs.empty())
+                if attempt < 2:
+                    self.assertEqual(packets, [build_npc_click(npc_id)])
+            self.assertEqual(packets, [build_npc_click(npc_id),
+                                       build_npc_menu_choice(npc_id, 255)])
+            self.assertIsNone(bot._dialog)
+            self.assertFalse(bot.client.npc_dialog_open)
+
+    def test_dialog_times_out_if_server_does_not_send_next_step(self):
+        with patch('tmw_npc.npc.time.monotonic', return_value=0) as clock:
+            bot, packets, npc_id = self._open_menu()
+            bot._dispatch_dialog()
+            job = bot._jobs.get_nowait()
+            self._dialog_reply(bot, job, ToolCall(
+                id='choose', name='npc_choose', arguments={'choice': 2}))
+            with patch.object(bot.client, 'quit_cleanly') as quit_game:
+                clock.return_value = 9
+                bot._dispatch_dialog()
+                quit_game.assert_not_called()
+                clock.return_value = 10
+                bot._dispatch_dialog()
+                quit_game.assert_called_once_with()
+            self.assertIsNone(bot._dialog)
+            self.assertTrue(bot._relogin)
+            self.assertEqual(packets[-1], build_npc_menu_choice(npc_id, 2))
 
     def test_every_call_gets_a_tool_message(self):
         bot = self._bot()
@@ -395,7 +557,8 @@ class HandleResultTest(unittest.TestCase):
     def test_prompt_context_lists_nearby(self):
         bot = self._bot()
         bot.client.beings = {
-            1: SimpleNamespace(block_id=42, name='Rill', x=51, y=50),
+            1: SimpleNamespace(block_id=42, name='Rill', x=51, y=50,
+                               species=7, max_hp=0),
         }
         bot.client.floor_items = {
             2: SimpleNamespace(block_id=501, name_id=999, amount=2,
@@ -480,6 +643,107 @@ class HandleResultTest(unittest.TestCase):
         bot = self._bot()
         res = self._text_result(reply='NOTHING', kind='chime')
         bot._handle_result(res)
+        self.assertEqual(bot.client.calls, [])
+
+    def test_combat_summary_posts_only_after_interval_and_can_stop_combat(self):
+        bot = self._bot()
+        bot.client._auto_attack_target = 7
+        bot.client.beings[7] = SimpleNamespace(
+            species=1002, max_hp=50, name='Bat')
+        with patch('tmw_npc.npc.time.monotonic', return_value=0):
+            bot._reset_combat_summary()
+            bot.handle_event('being_visible', SimpleNamespace(block_id=7))
+            bot.handle_event('action', SimpleNamespace(
+                src_id=100, dst_id=7, damage=10))
+            bot.handle_event('action', SimpleNamespace(
+                src_id=101, dst_id=7, damage=5))
+            del bot.client.beings[7]
+            bot.handle_event('being_remove', SimpleNamespace(block_id=7, reason=1))
+            bot._dispatch_combat_summary()
+            self.assertTrue(bot._jobs.empty())
+        with patch('tmw_npc.npc.time.monotonic', return_value=60):
+            bot._dispatch_combat_summary()
+            job = bot._jobs.get_nowait()
+            self.assertEqual(job.kind, 'combat')
+            self.assertIn('dealt 10 damage, took 0 damage',
+                          job.messages[-1]['content'])
+            self.assertIn('Bat x1', bot._prompt_context('Alice'))
+            self.assertEqual([t['function']['name'] for t in job.tools],
+                             ['stop_attack'])
+            bot._handle_result(self._text_result(
+                key=job.key, kind='combat', tools=job.tools, reply='NOTHING',
+                tool_calls=[ToolCall(id='c1', name='stop_attack', arguments={})]))
+            self.assertEqual(bot.client.calls, [('stand',)])
+            bot._dispatch_combat_summary()
+            self.assertTrue(bot._jobs.empty())
+
+    def test_hit_waits_for_both_workers_then_dispatches_before_minute(self):
+        bot = self._bot()
+        for slow in (False, True):
+            bot._enqueue_job(LlmJob(key='test', channel='public',
+                                    sender='Alice', user_text='', messages=[]),
+                             slow=slow)
+        # Workers have taken the jobs, so queue emptiness is not enough.
+        bot._jobs.get_nowait()
+        bot._slow_jobs.get_nowait()
+        for damage in (3, 5):
+            bot.handle_event('action', SimpleNamespace(
+                src_id=7, dst_id=100, damage=damage))
+            bot._dispatch_combat_summary()
+            self.assertTrue(bot._jobs.empty())
+        for expected in (True, False):
+            bot._results.put(self._text_result(reply='Hello'))
+            bot._drain_results()
+            bot._dispatch_combat_summary()
+            self.assertEqual(bot._jobs.empty(), expected)
+        job = bot._jobs.get_nowait()
+        self.assertIn('took 8 damage', job.messages[-1]['content'])
+        bot.handle_event('action', SimpleNamespace(
+            src_id=7, dst_id=100, damage=2))
+        bot._dispatch_combat_summary()
+        self.assertTrue(bot._jobs.empty())
+        bot._results.put(self._text_result(key=job.key, kind='combat',
+                                           reply='NOTHING'))
+        bot._drain_results()
+        bot._dispatch_combat_summary()
+        self.assertIn('took 2 damage',
+                      bot._jobs.get_nowait().messages[-1]['content'])
+
+    def test_likely_finishing_blow_dispatches_before_minute(self):
+        bot = self._bot()
+        bot.client.beings[7] = SimpleNamespace(
+            species=1002, max_hp=50, name='Bat')
+        bot.handle_event('being_visible', SimpleNamespace(block_id=7))
+        bot.handle_event('action', SimpleNamespace(
+            src_id=100, dst_id=7, damage=10))
+        bot._dispatch_combat_summary()
+        self.assertTrue(bot._jobs.empty())
+        del bot.client.beings[7]
+        bot.handle_event('being_remove', SimpleNamespace(block_id=7, reason=1))
+        bot._dispatch_combat_summary()
+        job = bot._jobs.get_nowait()
+        self.assertIn('Your likely finishing blows: Bat x1',
+                      job.messages[-1]['content'])
+
+    def test_summary_counts_monster_removed_in_same_packet_batch(self):
+        bot = self._bot()
+        with patch('tmw_npc.npc.monster_name', return_value='Bat'):
+            bot.handle_event('being_visible', SimpleNamespace(
+                block_id=7, species=1002, max_hp=50))
+        bot.handle_event('being_remove', SimpleNamespace(block_id=7, reason=1))
+        bot._combat_at = 0
+        bot._dispatch_combat_summary()
+        job = bot._jobs.get_nowait()
+        self.assertIn('Bat x1', job.messages[-1]['content'])
+        self.assertIsNone(job.tools)
+
+    def test_chime_cannot_start_combat_even_with_call(self):
+        bot = self._bot()
+        bot._handle_result(self._text_result(
+            kind='chime', reply='',
+            tool_calls=[ToolCall(id='c1', name='hunt',
+                                 arguments={'monster_name': 'Bat'})]))
+        self.assertEqual(bot.client._hunt_type, '')
         self.assertEqual(bot.client.calls, [])
 
     def test_silent_action_turn_gets_followup(self):

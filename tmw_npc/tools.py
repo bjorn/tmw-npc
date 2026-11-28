@@ -32,22 +32,33 @@ EMOTES = {
 }
 
 # Commands safe for a social NPC. Excludes anything that can move items
-# or zeny (trade/drop/use/buy/sell), combat, NPC dialogs, stats,
+# or zeny directly (trade/drop/use/buy/sell), stats,
 # 'online' (its packet polling would eat chat events meant for the
-# main loop), and 'follow' (it is driven by tmw-mcp's run_auto_behaviors
-# tick, which this loop does not run, so it would silently do nothing
-# and could drag the NPC across maps).
+# main loop), and 'follow' (which could drag the NPC across maps).
 # Commands safe for a social NPC. 'say' is deliberately absent: the
 # model speaks through message content anyway, and advertising it
 # only produced empty say({}) calls roughly half the time.
 DEFAULT_TOOL_ALLOW = [
     'emote', 'sit', 'stand', 'face', 'walk', 'pickup', 'equip',
     'respawn', 'party_reply', 'state', 'inventory', 'map', 'remember',
+    'attack', 'hunt', 'stop_attack',
+    'reachable_exits', 'go_to_exit',
+    'npc', 'npc_next', 'npc_close', 'npc_choose', 'npc_input_str',
+    'npc_input_int',
 ]
+
+COMBAT_TOOLS = {'attack', 'hunt', 'stop_attack'}
+EXIT_TOOLS = {'reachable_exits', 'go_to_exit'}
+DIALOG_TOOLS = {'npc', 'npc_next', 'npc_close', 'npc_choose',
+                'npc_input_str', 'npc_input_int'}
+
+
+def is_monster(being) -> bool:
+    return being.species >= 1002 and being.max_hp > 0
 
 # Commands whose results carry information the model may want to react
 # to; their outputs are fed back for one follow-up turn.
-QUERY_TOOLS = {'state', 'inventory', 'map'}
+QUERY_TOOLS = {'state', 'inventory', 'map', 'reachable_exits'}
 
 REMEMBER_SPEC = {
     'name': 'remember',
@@ -152,6 +163,12 @@ def build_tool_specs(allow: list[str] | None,
             }
         elif name in _SPECS:
             spec = _SPECS[name]
+            if name == 'attack':
+                spec = dict(spec, description='Attack a visible monster '
+                            'by its block ID. Cannot attack players.')
+        elif name in EXIT_TOOLS:
+            log.debug('Navigation tool %s needs a newer tmw-mcp checkout', name)
+            continue
         else:
             log.warning('Unknown tool in tool_allow: %s', name)
             continue
@@ -166,13 +183,6 @@ def build_tool_specs(allow: list[str] | None,
     return out
 
 
-def clamp_walk(client, kw: dict, radius: float) -> None:
-    """Keep walk targets within ``radius`` tiles of the player."""
-    px, py = client.player.x, client.player.y
-    kw['x'] = int(max(px - radius, min(px + radius, kw['x'])))
-    kw['y'] = int(max(py - radius, min(py + radius, kw['y'])))
-
-
 def run_tool(client, name: str, args: dict, *, channel: str,
              sender: str, cfg: dict, remember=None) -> str:
     """Execute one model-requested tool call. Returns a result string.
@@ -180,6 +190,22 @@ def run_tool(client, name: str, args: dict, *, channel: str,
     ``remember`` is a callable(fact, about) -> str for the memory store.
     """
     args = dict(args)
+
+    if name in COMBAT_TOOLS | EXIT_TOOLS:
+        allowed = cfg.get('tool_allow') or DEFAULT_TOOL_ALLOW
+        if not cfg.get('use_tools', True) or name not in allowed:
+            return f'Error: {name} is disabled'
+    if name in COMBAT_TOOLS:
+        if name == 'attack':
+            target = args.get('target_id')
+            if type(target) is not int:
+                return 'Error: target_id must be an integer'
+            being = client.beings.get(target)
+            if (target == client.account_id or being is None
+                    or not is_monster(being)):
+                return f'Error: #{target} is not a visible monster'
+        elif name == 'hunt' and not isinstance(args.get('monster_name'), str):
+            return 'Error: monster_name must be a string'
 
     if name == 'remember':
         if remember is None:
@@ -212,12 +238,9 @@ def run_tool(client, name: str, args: dict, *, channel: str,
         args = {'emote_id': emote_id}
         cmd = 'emote'
     elif name == 'walk':
-        try:
-            kw = {'x': int(args.get('x', 0)), 'y': int(args.get('y', 0))}
-        except (ValueError, TypeError) as e:
-            return f'Error: invalid walk coordinates: {e}'
-        clamp_walk(client, kw, cfg.get('walk_clamp_radius', 30))
-        args = kw
+        if any(type(args.get(k)) is not int or not 0 <= args[k] < 1024
+               for k in ('x', 'y')):
+            return 'Error: walk coordinates must be integers from 0 to 1023'
         cmd = 'walk'
     elif name == 'pickup':
         # Accept an item name instead of a bare id, and refuse ids for
@@ -278,6 +301,11 @@ def run_tool(client, name: str, args: dict, *, channel: str,
         cmd = spec['command']
 
     try:
-        return execute_tool_command(client, cmd, args)
+        was_attacking = name == 'stop_attack' and client._auto_attack_target
+        result = execute_tool_command(client, cmd, args)
+        if was_attacking:
+            # A stand request also cancels the server's continuous attack.
+            client.stand()
+        return result
     except Exception as e:
         return f'Error: {name} failed: {e}'
