@@ -84,6 +84,10 @@ DEFAULTS: dict = {
     # onto tmw-mcp commands (say, emote, walk, ...). tool_allow=None
     # uses the built-in safe default set.
     'use_tools': True,
+    'agent_enabled': True,
+    'agent_idle_seconds': 180,
+    # None places the task checkpoint alongside memory_file, empty disables persistence.
+    'agent_file': None,
     'tool_allow': None,
     'max_tool_calls': 6,        # tool calls executed per completion
     'tool_rounds': 1,         # follow-up calls for query tool results

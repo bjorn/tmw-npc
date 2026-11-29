@@ -23,6 +23,13 @@ beyond the Python standard library.
   from spamming; messages stuck in the queue too long are dropped.
 - A short per-sender history is kept so follow-up questions have
   context.
+- Chat prompts show current server-reported load and free capacity. With a
+  weight-aware `tmw-mcp`, inventory and floor previews show unit and stack
+  weights from client item data, in the same units as the server counter.
+  Heavy stacks appear first in the short carried-items preview. Pickup
+  requests that would exceed known capacity are refused before queuing;
+  unknown item weights are not assumed to be zero. The server still decides
+  whether any requested pickup succeeds.
 - Replies are OpenAI-style tool calls dispatched onto tmw-mcp's
   shared command layer (`tmw_mcp.commands`), so the character can act
   (say, emote, sit, walk, ...) instead of only sending text.
@@ -30,6 +37,45 @@ beyond the Python standard library.
   memories are injected into prompts so context survives restarts.
 - The LLM call runs on a worker thread; the game loop stays
   responsive and reconnects with backoff if the connection drops.
+
+## Autonomous quests
+
+After 180 idle seconds, Inferious can privately investigate a visible NPC
+he hasn't tried on this map. From verified NPC dialog he can adopt a concrete
+objective and completion criterion. He can answer quest menus, check current
+inventory, travel to other maps, attack visible monsters, collect and use
+items, and revisit the quest giver to hand them in. No initial candidate
+means no model call. A walk
+resumes on arrival or failure, not when the movement request is sent. NPC
+text is retained as an observation, not as a new instruction.
+
+You can give this same loop a goal: **"Inferious, find out what Vincent
+wants"** or **"Inferious, task: ask Vincent about his missing items"**.
+Ordinary chat and other direct action requests keep their existing handlers.
+New player input takes priority over a planner decision and interrupts its
+walk. A player investigation parks the idle goal; finishing or canceling it
+allows that goal to resume after a fresh state check. Use `task status`,
+`cancel task`, `stop exploring`, or `resume exploration` in addressed chat or
+a whisper. `stop exploring` persists until resumed.
+
+The planner waits for matching receipts and combat or movement outcomes;
+submitting a pickup or attack is not proof of a drop or kill. Quest goals
+survive travel and restart. Ordinary NPC menus use the same bounded dialog
+validator as requested interactions. Dedicated shop transactions and stat
+allocation retain their direct-request controls. A task stops after repeated
+failures or forty decisions. Random wandering is suspended during a task.
+
+Set `agent_enabled` to false to disable the loop, or adjust `agent_idle_seconds`.
+`agent_file` defaults to `memory_file` plus `.agent.json`; an empty string
+disables persistence. This separate checkpoint stores goals, attempted NPCs
+and bounded observations, never an executable pending action. On reconnect
+or restart the next decision gets a fresh view of the world.
+
+Each decision resends the current transcript with stable instructions and tool
+schemas. New decisions append calls, results and game updates; a long task
+compacts at a decision boundary. This supports provider-side prefix reuse
+without requiring it. `--verbose` logs cached prompt tokens when the endpoint
+reports them.
 
 ## Setup
 

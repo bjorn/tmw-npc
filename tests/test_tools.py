@@ -16,10 +16,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from tmw_mcp.commands import TOOL_SPECS
 from tmw_mcp.game import GameClient, SP_ZENY
 from tmw_mcp.maps import CollisionMap
-from tmw_mcp.packets import (InventoryAdd, NpcChoice, NpcClose, NpcMessage, NpcNext,
+from tmw_mcp.packets import (InventoryAdd, InventoryRemove, NpcChoice, NpcClose, NpcMessage, NpcNext,
                              build_npc_click, build_npc_close,
                              build_npc_menu_choice, build_npc_next)
 
+from tmw_npc.agent import TaskLoop
 from tmw_npc.chatlogic import build_mention_pattern
 from tmw_npc.llm import LlmError, ToolCall, parse_completion
 from tmw_npc.memory import Memory
@@ -53,7 +54,7 @@ class StubClient:
         self.player = SimpleNamespace(x=50, y=50, map_name='test',
                                       hp=50, max_hp=100, base_level=2,
                                       base_exp=40, next_base_exp=100,
-                                      zeny=135, status_point=60,
+                                      zeny=135, status_point=60, weight=0, max_weight=22500,
                                       str_=5, agi=5, vit=5, int_=5, dex=5, luk=5)
         self._auto_attack_target = 0
         self._hunt_type = ''
@@ -656,6 +657,174 @@ class HandleResultTest(unittest.TestCase):
             self.assertFalse(packets)
             self.assertIsNone(bot._shop)
 
+    def _planning_bot(self):
+        bot = self._bot()
+        bot.agent = TaskLoop(None, 30)
+        bot.agent.due = 0
+        client = bot.client = GameClient()
+        client.player.map_name = 'town'
+        packets = []
+        client.map_conn = SimpleNamespace(send_packet=packets.append)
+        npc_id = 110000001
+        client.beings[npc_id] = SimpleNamespace(
+            block_id=npc_id, name='Vincent', species=100, max_hp=0, x=4, y=0)
+        return bot, client, packets, npc_id
+
+    def _decide(self, bot, verb, **args):
+        bot._tick_agent()
+        job = bot._slow_jobs.get_nowait()
+        res = self._text_result(key=job.key, kind='agent', reply='not public speech',
+                                user_text=job.user_text, tools=job.tools,
+                                generation=job.generation,
+                                tool_calls=[ToolCall('one', verb, args)])
+        bot._results.put(res)
+        bot._drain_results()
+        return job
+
+    def test_autonomous_turns_wait_for_real_outcomes_and_reuse_prefix(self):
+        bot, c, packets, npc_id = self._planning_bot()
+        first = self._decide(bot, 'focus', name='Vincent', why='Learn about town.')
+        with patch('tmw_npc.npc.run_tool', return_value='Walking next to Vincent') as walk:
+            second = self._decide(bot, 'approach')
+        self.assertEqual(second.messages[:len(first.messages)], first.messages)
+        self.assertEqual(second.tools, first.tools)
+        self.assertEqual(bot.agent.waiting, 'arrival')
+        bot._tick_agent()
+        self.assertTrue(bot._slow_jobs.empty())
+        c.player.x = 3
+        walk.call_args.kwargs['notify']('[Walk] Arrived at (3,0)')
+        third = self._decide(bot, 'listen')
+        self.assertEqual(third.messages[:len(second.messages)], second.messages)
+        self.assertEqual(packets, [build_npc_click(npc_id)])
+        bot.handle_event(*c._handle_packet(NpcMessage(npc_id=npc_id, message='I need five legs.')))
+        bot.handle_event(*c._handle_packet(NpcClose(npc_id=npc_id)))
+        bot._dispatch_dialog()
+        fourth = self._decide(bot, 'finish', reason='He needs five legs.')
+        self.assertIn('Vincent said: I need five legs.', str(fourth.messages))
+        self.assertEqual(packets, [build_npc_click(npc_id), build_npc_close(npc_id)])
+        self.assertIsNone(bot.agent.goal)
+        bot.agent.due = 0
+        bot._tick_agent()
+        self.assertTrue(bot._slow_jobs.empty())
+
+    def test_player_interruption_cancels_stale_agent_menu_without_selecting_option(self):
+        bot, c, packets, npc_id = self._planning_bot()
+        c.player.x = 3
+        self._decide(bot, 'focus', name='Vincent', why='Ask for news.')
+        self._decide(bot, 'listen')
+        bot.handle_event(*c._handle_packet(NpcChoice(npc_id=npc_id, choices=['Pay 100 gp'])))
+        bot._dispatch_dialog()
+        job = bot._jobs.get_nowait()
+        bot._queue_text('p:Alice', 'public', 'Alice', 'wait')
+        self._dialog_reply(bot, job, ToolCall('one', 'npc_choose', {'choice': 1}))
+        self.assertEqual(packets, [build_npc_click(npc_id), build_npc_menu_choice(npc_id, 255)])
+        self.assertFalse(bot.agent.waiting)
+        self.assertTrue(bot._jobs.empty())
+
+    def test_idle_agent_adopts_collects_and_turns_in_quest(self):
+        bot, c, packets, npc_id = self._planning_bot()
+        c.player.x = 3
+        def server(packet):
+            bot.handle_event(*c._handle_packet(packet))
+
+        self._decide(bot, 'focus', name='Vincent', why='Look for work.')
+        self._decide(bot, 'listen')
+        server(NpcMessage(npc_id=npc_id, message='Bring me five insect legs.'))
+        server(NpcChoice(npc_id=npc_id, choices=['Yes.', 'Not now.']))
+        bot._dispatch_dialog()
+        self._dialog_reply(bot, bot._jobs.get_nowait(),
+                           ToolCall('accept', 'npc_choose', {'choice': 1}))
+        self.assertEqual(packets[-1], build_npc_menu_choice(npc_id, 1))
+        server(NpcClose(npc_id=npc_id))
+        bot._dispatch_dialog()
+        self._decide(bot, 'adopt_quest', objective='Deliver five insect legs to Vincent',
+                     evidence='Bring me five insect legs.', success='Vincent thanks me for them.')
+        self.assertIn('Deliver five', bot.agent.goal.objective)
+        server(InventoryAdd(index=3, amount=4, name_id=518))
+        self._decide(bot, 'inspect_inventory')
+        c.floor_items[7] = SimpleNamespace(block_id=7, name_id=518, amount=1, x=3, y=0)
+        self._decide(bot, 'pickup', item_id=7)
+        self.assertEqual(bot.agent.waiting, 'pickup')
+        server(InventoryAdd(index=4, amount=1, name_id=501))
+        self.assertEqual(bot.agent.waiting, 'pickup')
+        server(InventoryAdd(index=3, amount=1, name_id=518))
+        self.assertEqual(c.inventory[3].amount, 5)
+        self.assertFalse(bot.agent.waiting)
+        self._decide(bot, 'listen')
+        self.assertEqual(packets.count(build_npc_click(npc_id)), 2)
+        server(InventoryRemove(index=3, amount=5))
+        server(NpcMessage(npc_id=npc_id, message='Thanks for the five insect legs!'))
+        server(NpcClose(npc_id=npc_id))
+        bot._dispatch_dialog()
+        self._decide(bot, 'finish', reason='Thanks for the five insect legs!')
+        self.assertIsNone(bot.agent.goal)
+        self.assertNotIn(3, c.inventory)
+        self.assertIn('Evidence: Vincent said: Thanks', bot._recent_events[-1])
+
+    def test_quest_survives_map_change_without_replaying_walk(self):
+        bot, client, _, _ = self._planning_bot()
+        self._decide(bot, 'focus', name='Vincent', why='Look for work.')
+        bot.agent.goal.objective = 'Fetch five insect legs'
+        bot.agent.waiting = 'arrival'
+        bot.cfg.update(wander_min_interval=60, wander_max_interval=60)
+        client.player.map_name = 'woods'
+        bot.handle_event('map_change', None)
+        self.assertFalse(bot.agent.waiting)
+        self.assertEqual(bot.agent.goal.map_name, 'woods')
+        self.assertEqual(bot.agent.goal.objective, 'Fetch five insect legs')
+
+    def test_superseded_decision_does_not_act_and_player_task_resumes(self):
+        bot, c, packets, npc_id = self._planning_bot()
+        bot._tick_agent()
+        stale = bot._slow_jobs.get_nowait()
+        bot._queue_text('p:Alice', 'public', 'Alice', 'task: find out what Vincent wants')
+        with patch.object(bot, '_send_reply', return_value=True):
+            bot._agent_command('task: find out what Vincent wants', 'Alice', 'public')
+        bot._results.put(self._text_result(kind='agent', key=stale.key, generation=stale.generation,
+                         tool_calls=[ToolCall('x', 'listen', {})]))
+        bot._drain_results()
+        self.assertFalse(packets)
+        self.assertEqual(bot.agent.goal.sender, 'Alice')
+        self.assertIsNotNone(bot.agent.parked)
+        bot.pending.clear()
+        self._decide(bot, 'buy', item='Potion', count=2)
+        self.assertFalse(packets)
+        self.assertEqual(bot.agent.goal.failures, 1)
+        with patch.object(bot, '_send_reply', return_value=True):
+            self._decide(bot, 'finish', reason='Nothing more to inspect.')
+        self.assertEqual(bot.agent.goal.sender, '')
+
+    def test_wait_wakes_on_new_npc_and_failed_steps_stop_the_loop(self):
+        bot, client, _, npc_id = self._planning_bot()
+        self._decide(bot, 'wait', seconds=60)
+        bot._tick_agent()
+        self.assertTrue(bot._slow_jobs.empty())
+        del client.beings[npc_id]
+        bot._tick_agent()
+        self.assertFalse(bot.agent.waiting)
+        for _ in range(2):
+            self._decide(bot, 'focus', name='Missing NPC', why='Ask for news.')
+        bot._tick_agent()
+        self.assertIsNone(bot.agent.goal)
+        self.assertTrue(bot._slow_jobs.empty())
+
+    def test_restart_restores_evidence_not_pending_actions_and_compacts(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, 'goal.json')
+            a = TaskLoop(path, 30)
+            a.begin('Ask Vincent', 'town', 'Alice', 'whisper')
+            a.goal.attempted.append('Vincent')
+            a.waiting = 'dialog'
+            for i in range(34):
+                a.observe(f'page {i}')
+            restored = TaskLoop(path, 30)
+            self.assertEqual(restored.goal.attempted, ['Vincent'])
+            self.assertFalse(restored.job or restored.waiting)
+            self.assertIn('page 33', str(restored.decision('town')))
+            msgs = a.decision('town')
+            self.assertEqual(len(msgs), 3)
+            self.assertNotIn('page 0', str(msgs))
+
     def _begin_walk(self, bot, npc_id=None):
         bot.system_prompt = 'You are Npc.'
         bot.client = GameClient()
@@ -809,6 +978,22 @@ class HandleResultTest(unittest.TestCase):
         bot.handle_event(*client._handle_packet(NpcChoice(
             npc_id=npc_id, choices=['Cave', 'Town'])))
         return bot, packets, npc_id
+
+    def test_prompt_highlights_heavy_late_slot_and_floor_stack(self):
+        bot = self._bot()
+        bot.client.player.weight, bot.client.player.max_weight = 16842, 23400
+        bot.client.inventory = {i: SimpleNamespace(name_id=1, amount=1, equipped=0)
+                                for i in range(2, 16)}
+        bot.client.inventory[27] = SimpleNamespace(name_id=727, amount=2, equipped=0)
+        bot.client.floor_items[2] = SimpleNamespace(block_id=2, name_id=727, amount=1)
+        weights = {727: 8000, 1: 1}.get
+        with patch('tmw_npc.npc.item_name', side_effect=lambda i: 'Iten' if i == 727 else 'Arrow'), \
+                patch('tmw_npc.npc.item_weight', side_effect=weights), \
+                patch('tmw_mcp.items.item_weight', side_effect=weights):
+            context = bot._prompt_context('Alice')
+        self.assertIn('16842/23400 (72.0%, 6558 free)', context)
+        self.assertIn('[27] Iten x2 (weight 8000 each, 16000 total)', context)
+        self.assertIn('weight 8000 each, 8000 total; too heavy to pick up', context)
 
     def test_inventory_timeline_records_confirmed_delta_only(self):
         bot, _, _ = self._open_menu()

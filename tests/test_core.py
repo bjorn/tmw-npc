@@ -188,7 +188,8 @@ class ChatLogicTest(unittest.TestCase):
                               context='Things you remember')
         self.assertEqual([m['role'] for m in msgs],
                          ['system', 'user'])
-        self.assertIn('Things you remember', msgs[0]['content'])
+        self.assertEqual(msgs[0]['content'], 'SYS')
+        self.assertIn('Things you remember', msgs[-1]['content'])
 
     def test_build_afterthought_messages(self):
         msgs = build_afterthought_messages(

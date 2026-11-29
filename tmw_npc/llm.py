@@ -149,4 +149,9 @@ class ChatClient:
             except json.JSONDecodeError as e:
                 raise LlmError(f'LLM returned invalid JSON: {e}') from e
             else:
+                usage = data.get('usage') or {}
+                details = usage.get('prompt_tokens_details') or {}
+                if 'cached_tokens' in details:
+                    log.debug('Prompt tokens: %s, cached: %s', usage.get('prompt_tokens'),
+                              details['cached_tokens'])
                 return parse_completion(data)

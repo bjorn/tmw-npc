@@ -142,9 +142,10 @@ def build_tool_specs(allow: list[str] | None,
             spec = {
                 'name': 'pickup',
                 'command': 'pickup',
-                'description': 'Pick up an item off the ground, by '
-                               'item_id from the nearby items list or '
-                               'by name.',
+                'description': 'Request pickup of a whole floor stack by item_id or name. '
+                               'Consider its weight and your remaining capacity first. '
+                               'Warn the player before accepting a gift that would '
+                               'put you at or above half capacity. A request is not a receipt.',
                 'parameters': {
                     'type': 'object',
                     'properties': {

@@ -7,3 +7,5 @@ dist/
 credentials.json
 npc-config.json
 npc-memory.json
+*.agent.json
+*.agent.json.tmp
