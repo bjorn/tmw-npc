@@ -99,6 +99,7 @@ DEFAULTS: dict = {
     'wander_min_interval': 90.0,
     'wander_max_interval': 300.0,
     'wander_radius': 4,
+    'shop_max_purchase_gp': 500,
 
     # Reconnect backoff after the map connection drops.
     'reconnect_delay': 5.0,

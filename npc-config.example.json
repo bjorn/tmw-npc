@@ -10,6 +10,7 @@
     "afterthought_delay": 20,
     "afterthought_timeout": 120,
     "use_tools": true,
+    "shop_max_purchase_gp": 500,
     "tool_allow": null,
     "max_tool_calls": 6,
     "tool_rounds": 1,

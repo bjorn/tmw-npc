@@ -14,6 +14,7 @@ from tmw_mcp.items import item_name
 from tmw_mcp.maps import load_collision
 
 from .chatlogic import clean_reply, reply_budget, reply_prefix
+from .shops import SHOP_TOOLS, shop_spec
 
 log = logging.getLogger(__name__)
 
@@ -33,7 +34,7 @@ EMOTES = {
 }
 
 # Commands safe for a social NPC. Excludes anything that can move items
-# or zeny to another character (trade/drop/buy/sell),
+# or zeny to another player (trade/drop),
 # 'online' (its packet polling would eat chat events meant for the
 # main loop), and 'follow' (which could drag the NPC across maps).
 # Commands safe for a social NPC. 'say' is deliberately absent: the
@@ -42,7 +43,7 @@ EMOTES = {
 DEFAULT_TOOL_ALLOW = [
     'emote', 'sit', 'stand', 'face', 'walk', 'pickup', 'equip', 'use',
     'respawn', 'party_reply', 'state', 'stat', 'inventory', 'map', 'remember',
-    'attack', 'hunt', 'stop_attack',
+    'attack', 'hunt', 'stop_attack', 'browse_shop', 'buy', 'sell',
     'reachable_exits', 'go_to_exit',
     'npc', 'npc_next', 'npc_close', 'npc_choose', 'npc_input_str',
     'npc_input_int',
@@ -120,7 +121,9 @@ def build_tool_specs(allow: list[str] | None,
     for name in names:
         if name == 'remember' and not with_memory:
             continue
-        if name == 'remember':
+        if name in SHOP_TOOLS:
+            spec = shop_spec(name)
+        elif name == 'remember':
             spec = dict(REMEMBER_SPEC)
         elif name == 'walk' and 'go_to_exit' in _SPECS:
             spec = dict(_SPECS['walk'],
@@ -274,6 +277,8 @@ def run_tool(client, name: str, args: dict, *, channel: str,
     ``remember`` is a callable(fact, about) -> str for the memory store.
     """
     args = dict(args)
+    if name in SHOP_TOOLS | {'shop_buy', 'shop_sell'}:
+        return 'Error: a direct managed shop interaction is required'
 
     allowed = cfg.get('tool_allow') or DEFAULT_TOOL_ALLOW
     # Speech salvage is an alternative to normal reply text, not a game action.

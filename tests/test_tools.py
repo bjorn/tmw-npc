@@ -425,6 +425,7 @@ class HandleResultTest(unittest.TestCase):
         bot.client = StubClient()
         bot._last_zeny = bot.client.player.zeny
         bot._pending_stat = None
+        bot._shop = None
         bot._walk_turn = None
         bot._walk_sequence = 0
         bot._dialog = None
@@ -541,6 +542,119 @@ class HandleResultTest(unittest.TestCase):
         )
         base.update(kw)
         return LlmResult(**base)
+
+    def _open_shop(self, action, text, *, distance=1, **kwargs):
+        bot = self._bot()
+        bot.client = GameClient()
+        client = bot.client
+        packets = []
+        client.map_conn = SimpleNamespace(send_packet=packets.append)
+        client.player.zeny = 120
+        npc_id = 110000001
+        client.beings[npc_id] = SimpleNamespace(
+            block_id=npc_id, species=100, max_hp=0, name='Lena', x=0, y=distance)
+        client.inventory[2] = SimpleNamespace(name_id=501, amount=4, equipped=0)
+        args = {'shop': 'Lena', **kwargs}
+        res = self._text_result(reply='Done!', user_text=text,
+                                tool_calls=[ToolCall(id='c', name=action, arguments=args)])
+        bot._handle_result(res)
+        if bot._shop and distance == 1:
+            self.assertEqual(packets, [build_npc_click(npc_id)])
+            bot.handle_event('shop_choice', SimpleNamespace(npc_id=npc_id))
+        return bot, packets
+
+    def test_browse_quotes_without_transaction(self):
+        bot, packets = self._open_shop('browse_shop', 'What does Lena sell?')
+        with patch('tmw_npc.shops.item_name', return_value='Potion'):
+            bot.handle_event('shop_buy_list', SimpleNamespace(
+                items=[SimpleNamespace(price=20, name_id=501)]))
+        self.assertIsNone(bot._shop)
+        self.assertIn('Potion: 20', bot._recent_events[-1])
+        self.assertFalse(any(p[:2] == b'\xc8\x00' for p in packets))
+
+    def test_shop_walk_clicks_only_after_arrival(self):
+        with patch('tmw_npc.npc.run_tool', return_value='Walking next to Lena') as walk:
+            bot, packets = self._open_shop('browse_shop', 'browse Lena', distance=4)
+        self.assertFalse(packets)
+        self.assertEqual(walk.call_args.args[1:], ('walk', {'npc_name': 'Lena'}))
+        bot.client.player.y = 3
+        walk.call_args.kwargs['notify']('[Walk] Arrived at (0,3)')
+        self.assertEqual(packets, [build_npc_click(110000001)])
+
+    def test_purchase_cannot_exceed_live_balance_or_configured_limit(self):
+        for balance, limit in [(10, 500), (500, 10)]:
+            bot, packets = self._open_shop('buy', 'buy a Potion', item='Potion', count=1)
+            bot.client.player.zeny = balance
+            bot._shop.limit = limit
+            with patch('tmw_npc.shops.item_name', return_value='Potion'):
+                bot.handle_event('shop_buy_list', SimpleNamespace(
+                    items=[SimpleNamespace(price=20, name_id=501)]))
+            self.assertIn('Not purchased', bot._recent_events[-1])
+            self.assertFalse(any(p[:2] == b'\xc8\x00' for p in packets))
+
+    def test_purchase_uses_fresh_price_and_waits_for_ack(self):
+        for price, outcome in [(25, 'Bought'), (26, 'Not purchased'), (61, 'Not purchased')]:
+            with self.subTest(price=price):
+                bot, packets = self._open_shop('buy', 'Npc buy two Potions from Lena '
+                                               'for at most 50 gp total', item='Potion', count=2)
+                event = SimpleNamespace(items=[SimpleNamespace(price=price, name_id=501)])
+                with patch('tmw_npc.shops.item_name', return_value='Potion'):
+                    bot.handle_event('shop_buy_list', event)
+                    bot.handle_event('shop_buy_list', event)
+                orders = [p for p in packets if p[:2] == b'\xc8\x00']
+                if price == 25:
+                    self.assertEqual(len(orders), 1)
+                    self.assertEqual(struct.unpack_from('<HH', orders[0], 4), (2, 501))
+                    self.assertFalse(bot._recent_events)
+                    bot.handle_event('shop_buy_result', SimpleNamespace(fail=0))
+                else:
+                    self.assertFalse(orders)
+                self.assertTrue(bot._recent_events[-1].startswith(outcome))
+
+    def test_sale_rechecks_slot_and_server_result(self):
+        for change in ('missing', 'replaced', 'equipped', 'short', 'ok'):
+            with self.subTest(change=change):
+                bot, packets = self._open_shop('sell', 'sell 3 Potions to Lena',
+                                               item='Potion', count=3)
+                inventory = bot.client.inventory
+                if change == 'missing':
+                    inventory.clear()
+                elif change == 'replaced':
+                    inventory[2].name_id = 777
+                elif change == 'equipped':
+                    inventory[2].equipped = 1
+                elif change == 'short':
+                    inventory[2].amount = 2
+                with patch('tmw_npc.shops.item_name', return_value='Potion'):
+                    bot.handle_event('shop_sell_list', SimpleNamespace(
+                        items=[{'index': 2, 'price': 10}]))
+                orders = [p for p in packets if p[:2] == b'\xc9\x00']
+                if change == 'ok':
+                    self.assertEqual(len(orders), 1)
+                    self.assertEqual(struct.unpack_from('<HH', orders[0], 4), (2, 3))
+                    bot.handle_event('shop_sell_result', SimpleNamespace(fail=1))
+                    self.assertIn('Server rejected sell', bot._recent_events[-1])
+                else:
+                    self.assertFalse(orders)
+
+    def test_purchase_timeout_never_retries(self):
+        bot, packets = self._open_shop('buy', 'buy a Potion', item='Potion', count=1)
+        with patch('tmw_npc.shops.item_name', return_value='Potion'):
+            bot.handle_event('shop_buy_list', SimpleNamespace(
+                items=[SimpleNamespace(price=30, name_id=501)]))
+        bot._shop.deadline = 0
+        with patch.object(bot.client, 'quit_cleanly'):
+            bot._check_shop_timeout()
+        self.assertTrue(bot._relogin)
+        self.assertIn('Unconfirmed buy', bot._recent_events[-1])
+        self.assertEqual(len([p for p in packets if p[:2] == b'\xc8\x00']), 1)
+
+    def test_model_cannot_turn_a_question_or_different_order_into_spending(self):
+        for text in ('What does Lena sell?', 'buy a Potion if you think it is useful',
+                     'buy 2 Potions', 'buy a Potion from Bob', 'do not buy a Potion'):
+            bot, packets = self._open_shop('buy', text, item='Potion', count=1)
+            self.assertFalse(packets)
+            self.assertIsNone(bot._shop)
 
     def _begin_walk(self, bot, npc_id=None):
         bot.system_prompt = 'You are Npc.'

@@ -46,6 +46,7 @@ from .config import load_config, llm_token, resolve_system_prompt
 from .llm import ChatClient, Completion, LlmError
 from .memory import Memory
 from .ratelimit import RateLimiter
+from .shops import DEFAULT_SPEND_LIMIT, SHOP_TIMEOUT, SHOP_TOOLS, Shop, authorized_limit
 
 try:
     from .tools import (
@@ -259,6 +260,7 @@ class NpcBot:
 
         self.client: GameClient | None = None
         self._pending_stat: PendingStat | None = None
+        self._shop: Shop | None = None
         self._walk_turn: WalkTurn | None = None
         self._walk_sequence = 0
         self._dialog: DialogSession | None = None
@@ -284,6 +286,12 @@ class NpcBot:
         # New input supersedes any reflection still pending.
         self._generation += 1
         self._afterthoughts.clear()
+        if (self._shop and self._shop.sender == sender and self._shop.phase != 'result'
+                and text.strip().casefold().removeprefix(self.char_name.casefold()).strip(' ,:!.')
+                in ('stop', 'cancel', 'cancel order', 'cancel shop')):
+            self._finish_shop('Shop request canceled; no transaction sent.',
+                              reconnect=self._shop.phase != 'approach')
+            return
         p = self.pending.get(key)
         if p is None:
             p = PendingReply(key=key, channel=channel, sender=sender,
@@ -302,6 +310,8 @@ class NpcBot:
         client = self.client
         if client is not None:
             self._record_combat_event(client, etype, data)
+            if self._shop and self._shop_event(etype, data):
+                return
             self._record_dialog_event(etype, data)
             if etype in ('map_change', 'map_server_change'):
                 p = client.player
@@ -562,7 +572,12 @@ class NpcBot:
                                  in enumerate(data.choices, 1) if text)
             self._record_recent_event(f'{dialog.label} offered: {choices}')
         if etype == 'shop_choice':
-            self._abort_dialog('shop interactions are not supported')
+            self._dialog = None
+            client._reset_npc_dialog()
+            self._record_recent_event(f'{dialog.label} is a shopkeeper.')
+            if dialog.request:
+                self._shop_reply(dialog.request.channel, dialog.request.sender,
+                                 f'{dialog.label} is a shopkeeper. Ask me to browse prices.')
             return
         if action:
             log.info('NPC dialog #%d is waiting for %s', dialog.npc_id, action)
@@ -571,6 +586,125 @@ class NpcBot:
             dialog.attempts = 0
             dialog.error = ''
             dialog.deadline = time.monotonic()
+
+    def _shop_reply(self, channel, sender, text):
+        self._send_reply(channel, sender, self._fit_chat_reply(text, channel, sender))
+
+    def _finish_shop(self, text, *, reconnect=False):
+        shop, self._shop = self._shop, None
+        if shop.phase == 'approach':
+            self.client._cancel_path()
+        if self.client.npc_id == shop.npc_id and shop.phase != 'approach':
+            self.client._reset_npc_dialog()
+        self._record_recent_event(text)
+        log.info('Shop: %s', text)
+        self._shop_reply(shop.channel, shop.sender, text)
+        if reconnect:
+            # Price lists and transaction replies do not identify the request.
+            self._relogin = True
+            self.client.quit_cleanly()
+
+    def _start_shop(self, action, args, res):
+        client = self.client
+        if (self._shop or self._walk_turn or self._dialog or client.npc_dialog_open
+                or client._auto_attack_target or client._hunt_type):
+            return 'Error: finish the current interaction or stop combat first'
+        name, item = args.get('shop'), args.get('item', '')
+        side = args.get('list', 'buy') if action == 'browse_shop' else action
+        if (not isinstance(name, str) or not name.strip() or not isinstance(item, str)
+                or side not in ('buy', 'sell')):
+            return 'Error: specify the visible shopkeeper, item name and a valid list'
+        matches = [b for b in client.beings.values() if is_npc(b) and
+                   (b.name or '').casefold() == name.strip().casefold()]
+        if len(matches) != 1:
+            return 'Error: specify one visible NPC by exact name'
+        npc = matches[0]
+        count = args.get('count', 0)
+        shop = Shop(action, side, npc.name, npc.block_id, res.channel, res.sender,
+                    item.strip(), count)
+        if action != 'browse_shop':
+            limit = authorized_limit(action, res.user_text, self.char_name, shop.item,
+                                     count, npc.name, self.cfg.get(
+                                         'shop_max_purchase_gp', DEFAULT_SPEND_LIMIT))
+            if limit is None:
+                return ('Error: no matching explicit order; browse prices or ask the '
+                        'player to specify buy/sell, count and exact item name')
+            shop.limit = limit
+        self._shop = shop
+        self._afterthoughts.pop(res.key, None)
+        shop.deadline = time.monotonic() + 60
+
+        def open_menu():
+            shop.phase = 'choice'
+            shop.deadline = time.monotonic() + SHOP_TIMEOUT
+            client.click_npc(shop.npc_id)
+
+        def arrived(outcome):
+            if self._shop is not shop:
+                return
+            if outcome.startswith('[Walk] Arrived') and self._near_shop():
+                open_menu()
+            else:
+                self._finish_shop(f'Could not reach {shop.label}; no transaction sent.')
+
+        if self._near_shop():
+            client._cancel_path()
+            open_menu()
+        else:
+            result = run_tool(client, 'walk', {'npc_name': npc.name}, channel=res.channel,
+                              sender=res.sender, cfg=self.cfg, notify=arrived)
+            if result.startswith(('Error', 'BLOCKED')) and self._shop:
+                self._shop = None
+                return result
+        return f'Started shop request for {npc.name}.'
+
+    def _near_shop(self):
+        client = self.client
+        npc = client.beings.get(self._shop.npc_id)
+        return (npc is not None and
+                max(abs(npc.x - client.player.x), abs(npc.y - client.player.y)) <= 1)
+
+    def _shop_event(self, event, packet):
+        shop, client = self._shop, self.client
+        if event in ('map_change', 'map_server_change') or event.startswith('npc_'):
+            text = ('Transaction outcome unknown; not retrying.' if shop.phase == 'result'
+                    else 'No transaction sent.')
+            self._finish_shop(f'{shop.label}: shop interrupted. {text}',
+                              reconnect=shop.phase != 'approach' or event.startswith('npc_'))
+            return False
+        if event == 'shop_choice' and shop.phase == 'choice' and packet.npc_id == shop.npc_id:
+            shop.phase = 'list'
+            shop.deadline = time.monotonic() + SHOP_TIMEOUT
+            if shop.side == 'buy':
+                client.shop_buy(shop.npc_id)
+            else:
+                shop.slots = {idx: i.name_id for idx, i in client.inventory.items()}
+                client.shop_sell(shop.npc_id)
+            return True
+        if event == f'shop_{shop.side}_list' and shop.phase == 'list':
+            if client.npc_id != shop.npc_id or not self._near_shop():
+                self._finish_shop('Shop changed before ordering; no transaction sent.')
+                return True
+            shop.deadline = time.monotonic() + SHOP_TIMEOUT
+            text = shop.price_list(client, packet.items)
+            if text:
+                self._finish_shop(text)
+            return True
+        if event == f'shop_{shop.side}_result' and shop.phase == 'result':
+            verb = 'Bought' if shop.side == 'buy' else 'Sold'
+            self._finish_shop(f'Server rejected {shop.side}: {shop.quote}.' if packet.fail
+                              else f'{verb} {shop.quote}.')
+            return True
+        return False
+
+    def _check_shop_timeout(self):
+        shop = self._shop
+        if shop and time.monotonic() >= shop.deadline:
+            text = (f'Unconfirmed {shop.side}: {shop.quote}. Not retrying. Now '
+                    f'{self.client.player.zeny} gp, {shop.current_count(self.client)} carried.'
+                    if shop.phase == 'result' else
+                    f'{shop.label} timed out; no transaction sent.')
+            self._finish_shop(text, reconnect=shop.phase != 'approach')
 
     def _abort_dialog(self, reason: str) -> None:
         dialog, self._dialog = self._dialog, None
@@ -1247,7 +1381,18 @@ class NpcBot:
                         and res.kind != 'reply'):
                     results[tc.id] = f'Error: {tc.name} requires a direct reply'
                     continue
-                if tc.name in DIALOG_TOOLS:
+                if tc.name in SHOP_TOOLS:
+                    if (res.kind != 'reply' or len(res.tool_calls) != 1 or
+                            res.generation != self._generation):
+                        result = 'Error: use one shop tool alone on a current direct request'
+                    else:
+                        result = self._start_shop(tc.name, tc.arguments, res)
+                        if not result.startswith(('Error', 'BLOCKED')):
+                            log.info('Shop: %s', result)
+                            return
+                elif self._shop and tc.name not in QUERY_TOOLS:
+                    result = 'Error: finish the shop interaction first'
+                elif tc.name in DIALOG_TOOLS:
                     if (tc.name == 'npc' and res.kind in ('reply', 'walk_result')
                             and any(t['function']['name'] == 'npc'
                                     for t in res.tools or [])):
@@ -1383,6 +1528,7 @@ class NpcBot:
                                or seg in BACKGROUND_TOOLS)
                           and res.kind != 'afterthought'
                           and not self._dialog
+                          and not self._shop and seg not in SHOP_TOOLS
                           and seg not in COMBAT_TOOLS | DIALOG_TOOLS | {'use', 'stat'}
                           and (seg in ('say', 'whisper') or any(
                               t['function']['name'] == seg for t in res.tools or []))):
@@ -1485,6 +1631,7 @@ class NpcBot:
             self._dialog = None
             self._walk_turn = None
             self._pending_stat = None
+            self._shop = None
             self._reset_combat_summary()
             if _TOOLS_AVAILABLE:
                 self._combat_beings.update(
@@ -1568,6 +1715,9 @@ class NpcBot:
                     log.error('Event handler error: %s', e, exc_info=True)
 
             self._check_stat_result()
+            self._check_shop_timeout()
+            if self._relogin:
+                return
             self._dispatch_pending()
             self._drain_results()
             if self._offline:
@@ -1590,7 +1740,8 @@ class NpcBot:
                     client._auto_attack_target = 0
                 else:
                     run_auto_behaviors(client, tick_count)
-            self._maybe_wander()
+            if not self._shop:
+                self._maybe_wander()
             client._advance_path()
             self._dispatch_walk_result()
             client.send_ping()

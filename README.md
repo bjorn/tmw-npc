@@ -106,10 +106,17 @@ See `npc-config.example.json` for every option. Highlights:
   are acknowledged directly when the server requests them. An
   invalid response or missing tool call is retried after three seconds.
   After three failed attempts at the same step, it cancels the menu or
-  reconnects if there is no safe cancel. Shops are not supported.
+  reconnects if there is no safe cancel.
   A rolling in-memory timeline gives later chat turns the NPC's
   recent lines, numbered menu options, and the labels of selected
   answers, along with received items, walk outcomes, and other game events.
+- `browse_shop` shows prices from a visible shopkeeper, without trading.
+  For transactions use a direct order such as "Inferious, buy two Cactus
+  Drinks from Lena for at most 80 gp total" or "sell 3 Bat Wings to Lena".
+  The bot approaches the NPC and checks its current offer. Purchases cannot
+  exceed `shop_max_purchase_gp` (default 500 per order) or the player's
+  stated ceiling. Sales require a single matching, unequipped stack.
+  A missing acknowledgement is reported as uncertain and is never retried.
 - `attack`, `hunt`, and `stop_attack` are available in direct replies by
   default. `attack` only accepts visible monsters. Once a minute, if
   there was combat activity, the timeline records a summary of damage

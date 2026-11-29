@@ -1,0 +1,104 @@
+"""Shop requests bound to a single player order and server price list."""
+
+import re
+from dataclasses import dataclass, field
+
+from tmw_mcp.items import item_name
+
+SHOP_TOOLS = {'browse_shop', 'buy', 'sell'}
+SHOP_TIMEOUT = 10
+DEFAULT_SPEND_LIMIT = 500
+
+
+def shop_spec(action):
+    props = {'shop': {'type': 'string', 'description': 'Exact visible shopkeeper name'},
+             'item': {'type': 'string', 'description': 'Exact item display name'}}
+    required = ['shop']
+    if action == 'browse_shop':
+        props['list'] = {'type': 'string', 'enum': ['buy', 'sell']}
+        description = ('Read prices without trading. Use list=buy for goods the shop sells '
+                       'or sell for inventory it will buy. Specify item to quote one item.')
+    else:
+        props['count'] = {'type': 'integer', 'minimum': 1, 'maximum': 65535}
+        required += ['item', 'count']
+        description = (f'{action.capitalize()} the exact item and quantity explicitly '
+                       'requested by the player. For vague requests only browse prices.')
+    return {'name': action, 'description': description, 'parameters': {
+        'type': 'object', 'properties': props, 'required': required,
+        'additionalProperties': False}}
+
+
+@dataclass
+class Shop:
+    action: str
+    side: str
+    label: str
+    npc_id: int
+    channel: str
+    sender: str
+    item: str = ''
+    count: int = 0
+    limit: int = 0
+    phase: str = 'approach'
+    deadline: float = 0
+    slots: dict = field(default_factory=dict)
+    quote: str = ''
+    item_id: int = 0
+
+    def current_count(self, client):
+        return sum(i.amount for i in client.inventory.values() if i.name_id == self.item_id)
+
+    def price_list(self, client, rows):
+        """Return a final report, or submit exactly once and await the reply."""
+        offers = []
+        for row in rows:
+            if self.side == 'buy':
+                offers.append((item_name(row.name_id), row.price, row.name_id, row.name_id))
+            else:
+                idx = row['index']
+                slot = client.inventory.get(idx)
+                if (slot and not slot.equipped and slot.amount > 0
+                        and self.slots.get(idx) == slot.name_id):
+                    offers.append((item_name(slot.name_id), row['price'], idx, slot.name_id))
+        if self.item:
+            offers = [o for o in offers if o[0].casefold() == self.item.casefold()]
+        if not offers:
+            return f'{self.label}: no matching items on the {self.side} list.'
+        if self.action == 'browse_shop':
+            return f'{self.label} ({self.side}, gp each): ' + ', '.join(
+                f'{name}: {price}' for name, price, _, _ in offers[:12]) + (
+                    '; ask about a specific item for more.' if len(offers) > 12 else '.')
+        if len(offers) != 1:
+            return f'{self.label}: ambiguous item or stack; no transaction sent.'
+        name, price, key, self.item_id = offers[0]
+        total = price * self.count
+        self.quote = f'{self.count} x {name} for {total} gp at {self.label}'
+        if self.side == 'buy' and (total > self.limit or total > client.player.zeny):
+            return f'Not purchased: {self.quote} exceeds the spending limit or balance.'
+        if self.side == 'sell' and client.inventory[key].amount < self.count:
+            return f'Not sold: insufficient inventory for {self.quote}.'
+        self.phase = 'result'
+        if self.side == 'buy':
+            client.buy_items([(self.count, key)])
+        else:
+            client.sell_items([(key, self.count)])
+        return None
+
+
+def authorized_limit(action, text, char_name, item, count, shop, limit):
+    """Match a whole directive, not item names or prices invented by the model."""
+    if type(count) is not int or not 1 <= count <= 65535 or not item:
+        return None
+    text = re.sub(r'^' + re.escape(char_name) + r'\b[\s,:!]*', '', text.strip(), flags=re.I)
+    words = ('one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten')
+    qty = str(count) + ('|' + words[count - 1] if count <= len(words) else '')
+    if count == 1:
+        qty += '|a|an'
+    noun = re.escape(item) + ('s?' if count != 1 and not item.endswith('s') else '')
+    pattern = (rf'(?:please\s+)?{action}\s+(?:{qty})\s+{noun}'
+               rf'(?:\s+(?:from|to|at)\s+{re.escape(shop)})?'
+               r'(?:\s+for (?:at most|up to) ([0-9]{1,9}) (?:gp|gold)(?: total)?)?[.!]?')
+    m = re.fullmatch(pattern, text, re.I)
+    if not m or (m[1] and action != 'buy'):
+        return None
+    return min(limit, int(m[1])) if m[1] else limit
