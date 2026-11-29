@@ -199,12 +199,14 @@ def build_tool_specs(allow: list[str] | None,
             spec = _SPECS[name]
             if name == 'stat':
                 spec = dict(spec, description=(
-                    'Raise one base attribute by one level, spending status points. '
-                    'Call alone for a player request, not to inspect stats. '
-                    'The server must confirm the change.'),
+                    'Spend status points only if you decide this fits your build. '
+                    'Player advice is optional; you can discuss it or decline. Call alone '
+                    'with the base attribute and your chosen final target, or omit target '
+                    'for one level. Wait for the outcome before reporting progress.'),
                     parameters={'type': 'object', 'additionalProperties': False,
                                 'properties': {'stat_name': {'type': 'string',
-                                                             'enum': list(STAT_FIELDS)}},
+                                                             'enum': list(STAT_FIELDS)},
+                                               'target': {'type': 'integer', 'minimum': 1, 'maximum': 99}},
                                 'required': ['stat_name']})
             elif name == 'attack':
                 spec = dict(spec, description='Attack a visible monster '

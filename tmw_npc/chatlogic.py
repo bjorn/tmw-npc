@@ -23,25 +23,15 @@ BUILTIN_IGNORED_SENDERS = {'server', 'gm'}
 _ACTION_VERBS = {
     'attack': ('attack', 'hunt'), 'kill': ('attack', 'hunt'),
     'hunt': ('hunt', 'attack'), 'stop hunting': ('stop_attack',),
-    'walk': ('walk', 'go_to_exit'), 'talk to': ('npc', 'walk'),
-    'interact with': ('npc', 'walk'), 'equip': ('equip',), 'drink': ('use',),
+    'walk': ('walk', 'go_to_exit'), 'equip': ('equip',), 'drink': ('use',),
     'pick up': ('pickup',), 'sit': ('sit',), 'stand': ('stand',),
-    'buy': ('buy', 'browse_shop'), 'sell': ('sell', 'browse_shop'),
+    'buy': ('buy', 'browse_shop'),
 }
 
 
 def requested_action(text: str, char_name: str) -> tuple:
     text = re.sub(r'^' + re.escape(char_name) + r'\b[\s,:!]*', '',
                   text.strip(), flags=re.I).casefold()
-    shop = re.match(r'(?:please )?(?:talk to|interact with)\b.*?\b(?:and |[.] *)(sell|buy)\b', text)
-    if shop:
-        return (shop[1], 'browse_shop')
-    if re.match(r'(?:please )?(?:talk to|interact with)\b.*\bshop(?:keeper)?\b', text):
-        return ('browse_shop',)
-    if re.match(r'(?:please\s+)?(?:raise|increase|boost)\s+(?:your\s+)?'
-                r'(?:str|strength|agi|agility|vit|vitality|int|intelligence|'
-                r'dex|dexterity|luk|luck|stats?)\b', text):
-        return ('stat',)
     match = re.match(r'(?:please\s+)?(' + '|'.join(_ACTION_VERBS) + r')\b', text)
     return _ACTION_VERBS[match[1]] if match else ()
 

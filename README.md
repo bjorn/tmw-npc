@@ -138,8 +138,10 @@ See `npc-config.example.json` for every option. Highlights:
 - `use` activates one carried usable item by exact `name` or inventory `index`
   during a direct reply. It is separate from `equip`; the game server
   decides whether the item takes effect.
-- "Inferious, raise your VIT to 15" raises one level at a time, waiting
-  for a server update and checking available points before sending the next.
+- Inferious treats stat advice as a suggestion. In a direct conversation he
+  can decline, discuss his build, or choose an attribute and target. The
+  controller checks the cost and waits for each confirmed increase. The
+  model receives one final outcome to report, not one turn per level.
   `cancel stats` stops future increases, not a packet already sent.
 - "Inferious, drop 2 Itens" or "drop all Itens" drops from a single
   unequipped stack on an explicit player order. Item type IDs work too.
@@ -164,16 +166,20 @@ See `npc-config.example.json` for every option. Highlights:
   recent lines, numbered menu options, and the labels of selected
   answers, along with received items, walk outcomes, and other game events.
 - `browse_shop` shows prices from a visible shopkeeper, without trading.
-  For transactions use a direct order such as "Inferious, buy two Cactus
-  Drinks from Lena for at most 80 gp total" or "sell 3 Bat Wings to Lena".
+  Purchases still require an explicit order such as "Inferious, buy two
+  Cactus Drinks from Lena for at most 80 gp total".
   The bot approaches the NPC and checks its current offer. Purchases cannot
   exceed `shop_max_purchase_gp` (default 500 per order) or the player's
   stated ceiling. Sales require a single matching, unequipped stack.
   Shops can be used across a counter within the server interaction range.
   Display names, compact names such as `DiamondPowder`, and numeric item
-  IDs can select an offer. For a less formally worded sale, the bot can
-  quote the item, count, total and shop without selling. The requesting
-  player can reply `confirm sale` in the same channel within 60 seconds.
+  IDs can select an offer. A player's suggestion to sell goes to the
+  model, not a command parser. Inferious can keep the item, check prices,
+  or make a sale himself without asking the player to confirm. He chooses
+  a quantity (or the entire stack) and can set a minimum unit price.
+  Inventory and shop sell-price previews mark items flagged `sellProtected`
+  in client data with `[do not sell]`. This advises Inferious to keep them;
+  it is not a server-enforced ban.
   A missing acknowledgement is reported as uncertain and is never retried.
 - `attack`, `hunt`, and `stop_attack` are available in direct replies by
   default. `attack` only accepts visible monsters. Once a minute, if

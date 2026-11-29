@@ -5,6 +5,12 @@ from dataclasses import dataclass, field
 
 from tmw_mcp.items import item_name
 
+try:
+    from tmw_mcp.items import sale_warning
+except ImportError:  # Older client versions don't expose sellProtected.
+    def sale_warning(item_id):
+        return ''
+
 SHOP_TOOLS = {'browse_shop', 'buy', 'sell'}
 SHOP_TIMEOUT = 10
 SHOP_RANGE = 15  # tmwAthena npc_checknear: configured area_size (14) plus one.
@@ -12,13 +18,22 @@ DEFAULT_SPEND_LIMIT = 500
 
 
 def shop_spec(action):
-    props = {'shop': {'type': 'string', 'description': 'Exact visible shopkeeper name'},
+    props = {'shop': {'type': 'string', 'description': 'Choose a shopkeeper from visible NPCs; pass its display name or block ID, not the player wording.'},
              'item': {'type': 'string', 'description': 'Item display name, compact name, or numeric item type ID (not slot)'}}
     required = ['shop']
     if action == 'browse_shop':
         props['list'] = {'type': 'string', 'enum': ['buy', 'sell']}
         description = ('Read prices without trading. Use list=buy for goods the shop sells '
                        'or sell for inventory it will buy. Specify item to quote one item.')
+    elif action == 'sell':
+        props['count'] = {'oneOf': [{'type': 'integer', 'minimum': 1, 'maximum': 65535},
+                                    {'type': 'string', 'enum': ['all']}]}
+        props['min_unit_gp'] = {'type': 'integer', 'minimum': 0, 'description':
+                                'Optional minimum acceptable price per item, checked before selling.'}
+        required += ['item', 'count']
+        description = ('Sell only if you decide the sale makes sense. Call alone with the item '
+                       'you want to sell and a positive quantity or "all" for its whole stack. '
+                       'This commits the sale at the server price; browse first if price matters.')
     else:
         props['count'] = {'type': 'integer', 'minimum': 1, 'maximum': 65535}
         required += ['item', 'count']
@@ -38,15 +53,14 @@ class Shop:
     channel: str
     sender: str
     item: str = ''
-    count: int = 0
+    count: int | str = 0
     limit: int = 0
     phase: str = 'approach'
     deadline: float = 0
     slots: dict = field(default_factory=dict)
     quote: str = ''
     item_id: int = 0
-    confirm_sale: bool = False
-    quoted_slot: int = 0
+    min_unit_gp: int = 0
 
     def current_count(self, client):
         return sum(i.amount for i in client.inventory.values() if i.name_id == self.item_id)
@@ -69,21 +83,24 @@ class Shop:
             return f'{self.label}: no matching items on the {self.side} list.'
         if self.action == 'browse_shop':
             return f'{self.label} ({self.side}, gp each): ' + ', '.join(
-                f'{name}: {price}' for name, price, _, _ in offers[:12]) + (
+                f'{name}: {price}{sale_warning(item_id) if self.side == "sell" else ""}'
+                for name, price, _, item_id in offers[:12]) + (
                     '; ask about a specific item for more.' if len(offers) > 12 else '.')
         if len(offers) != 1:
             return f'{self.label}: ambiguous item or stack; no transaction sent.'
         name, price, key, self.item_id = offers[0]
+        if self.side == 'sell' and price < self.min_unit_gp:
+            return f'Not sold: {self.label} offers {price} gp per {name}, below {self.min_unit_gp} gp.'
+        if self.side == 'sell' and self.count == 'all':
+            self.count = client.inventory[key].amount
+        if type(self.count) is not int or not 1 <= self.count <= 65535:
+            return 'Invalid stack quantity; no transaction sent.'
         total = price * self.count
         self.quote = f'{self.count} x {name} for {total} gp at {self.label}'
         if self.side == 'buy' and (total > self.limit or total > client.player.zeny):
             return f'Not purchased: {self.quote} exceeds the spending limit or balance.'
         if self.side == 'sell' and client.inventory[key].amount < self.count:
             return f'Not sold: insufficient inventory for {self.quote}.'
-        if self.confirm_sale:
-            self.phase = 'confirm'
-            self.quoted_slot = key
-            return None
         self.phase = 'result'
         if self.side == 'buy':
             client.buy_items([(self.count, key)])
