@@ -200,6 +200,12 @@ class RunToolTest(unittest.TestCase):
         self.assertEqual(result, 'Said: Alice: hi')
         self.assertEqual(self.client.calls, [('say', 'Alice: hi')])
 
+    def test_whisper_command_filter_preserves_recipient_restriction(self):
+        for message in ('/trade Bob', 'hello'):
+            run_tool(self.client, 'whisper', {'target': 'Bob', 'message': message},
+                     channel='public', sender='Alice', cfg=CFG)
+        self.assertEqual(self.client.calls, [('whisper', 'Alice', 'hello')])
+
     def test_say_whisper_maps_to_whisper(self):
         result = run_tool(self.client, 'say', {'message': 'psst'},
                           channel='whisper', sender='Alice', cfg=CFG)

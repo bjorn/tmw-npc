@@ -296,12 +296,6 @@ def run_tool(client, name: str, args: dict, *, channel: str,
             message = reply_prefix(cfg, channel, sender) + message
             args = {'message': message}
             cmd = 'say'
-    elif name == 'whisper':
-        message = clean_reply(str(args.get('message', '')),
-                              reply_budget(cfg, 'whisper', sender))
-        if not message:
-            return 'Error: empty message'
-        args['message'] = message
     elif name == 'emote':
         emote_id = EMOTES.get(str(args.get('name', '')).lower())
         if emote_id is None:
@@ -376,6 +370,8 @@ def run_tool(client, name: str, args: dict, *, channel: str,
         args['message'] = clean_reply(str(args.get('message', '')),
                                       reply_budget(cfg, 'whisper', sender),
                                       cfg.get('char_name', ''))
+        if not args['message']:
+            return 'Error: empty message'
         cmd = 'whisper'
     else:
         spec = _SPECS.get(name)
