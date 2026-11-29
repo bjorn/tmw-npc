@@ -120,7 +120,7 @@ See `npc-config.example.json` for every option. Highlights:
   reflection can add an observation. Explicit action requests do not
   trigger one, and new input supersedes even an in-flight reflection.
 - `wander`, `wander_radius`, `wander_min_interval`,
-  `wander_max_interval`: ambient movement around the login spot.
+  `wander_max_interval`: ambient movement around the most recent login or warp.
 - `ignore_senders`: names that never get a reply.
 
 `TMW_NPC_CONFIG` points at a different config file; a handful of

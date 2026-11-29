@@ -443,6 +443,16 @@ class HandleResultTest(unittest.TestCase):
         self.assertIn('Gold: 1100 gp; unspent stat points: 60',
                       bot._prompt_context('Alice'))
 
+    def test_warps_reset_idle_wander_anchor_and_timer(self):
+        bot = self._bot()
+        bot.cfg.update(wander_min_interval=60, wander_max_interval=60)
+        with patch('tmw_npc.npc.time.monotonic', return_value=5):
+            for event, x in [('map_change', 112), ('map_server_change', 30)]:
+                bot.client.player.x = x
+                bot.handle_event(event, None)
+                self.assertEqual(bot.home, (x, 50))
+                self.assertEqual(bot.next_wander_at, 65)
+
     def test_direct_attack_promise_is_held_for_one_grounded_retry(self):
         bot = self._bot()
         res = self._text_result(reply="I'll attack now.", tools=bot.tools,

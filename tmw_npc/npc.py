@@ -294,6 +294,8 @@ class NpcBot:
             self._record_dialog_event(etype, data)
             if etype in ('map_change', 'map_server_change'):
                 p = client.player
+                self.home = (p.x, p.y)
+                self._schedule_wander()
                 self._record_recent_event(
                     f'Map changed to {p.map_name} at ({p.x}, {p.y}).')
             elif (etype == 'inventory_add' and data.pickup_fail == 0
@@ -1389,7 +1391,7 @@ class NpcBot:
             self.cfg['wander_max_interval'])
 
     def _maybe_wander(self) -> None:
-        """Take a short random walk near the login position."""
+        """Take a short random walk near the most recent map arrival."""
         if not self.cfg['wander'] or self.home is None or self._walk_turn:
             return
         client = self.client
