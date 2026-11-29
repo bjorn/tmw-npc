@@ -53,6 +53,7 @@ try:
         DIALOG_TOOLS,
         FIRST_NPC_BLOCK_ID,
         QUERY_TOOLS,
+        STAT_FIELDS,
         TOOL_MEMORY_NOTE,
         TOOL_USAGE_NOTE,
         build_tool_specs,
@@ -145,6 +146,15 @@ class DialogSession:
     selections: list[str] = field(default_factory=list)
     request: LlmResult | None = None
     range_feedback: str = ''
+
+
+@dataclass
+class PendingStat:
+    name: str
+    before: int
+    channel: str
+    sender: str
+    deadline: float
 
 
 @dataclass
@@ -248,6 +258,7 @@ class NpcBot:
             daemon=True)
 
         self.client: GameClient | None = None
+        self._pending_stat: PendingStat | None = None
         self._walk_turn: WalkTurn | None = None
         self._walk_sequence = 0
         self._dialog: DialogSession | None = None
@@ -947,6 +958,25 @@ class NpcBot:
                      channel, len(reply.encode('utf-8')), budget)
         return fitted
 
+    def _check_stat_result(self):
+        pending = self._pending_stat
+        if pending is None:
+            return
+        value = getattr(self.client.player, STAT_FIELDS[pending.name])
+        label = pending.name.upper()
+        if value > pending.before:
+            text = (f'{label} increased from {pending.before} to {value}. '
+                    f'{self.client.player.status_point} status points left.')
+        elif time.monotonic() >= pending.deadline:
+            text = f'I could not confirm an increase in {label}.'
+        else:
+            return
+        self._pending_stat = None
+        self._record_recent_event(text)
+        log.info('Stat result: %s', text)
+        self._send_reply(pending.channel, pending.sender,
+                         self._fit_chat_reply(text, pending.channel, pending.sender))
+
     def _is_ambient_echo(self, reply: str) -> bool:
         normalized = reply.casefold()
         for line in self._ambient or ():
@@ -980,6 +1010,10 @@ class NpcBot:
                 f'base XP {p.base_exp}/{p.next_base_exp}; {combat}.',
                 f'Gold: {p.zeny} gp; unspent stat points: {p.status_point}.',
             ]
+            if _TOOLS_AVAILABLE:
+                nearby.append('Base stats: ' + ', '.join(
+                    f'{name.upper()} {getattr(p, field)}'
+                    for name, field in STAT_FIELDS.items()))
             sex = AVATAR_SEX.get(_avatar_sex(client))
             if sex:
                 nearby.append(f'Avatar sex at login: {sex}.')
@@ -1209,7 +1243,7 @@ class NpcBot:
                 if not any(t['function']['name'] == tc.name for t in res.tools or []):
                     results[tc.id] = f'Error: {tc.name} was not offered on this turn'
                     continue
-                if (tc.name in COMBAT_TOOLS | {'go_to_exit'}
+                if (tc.name in COMBAT_TOOLS | {'go_to_exit', 'stat'}
                         and res.kind != 'reply'):
                     results[tc.id] = f'Error: {tc.name} requires a direct reply'
                     continue
@@ -1222,8 +1256,10 @@ class NpcBot:
                         result = 'Error: dialog responses require an active NPC turn'
                 elif self._dialog and tc.name in {
                         'walk', 'go_to_exit', 'pickup', 'attack', 'hunt',
-                        'respawn', 'use'}:
+                        'respawn', 'use', 'stat'}:
                     result = 'Error: finish the NPC dialog before taking that action'
+                elif tc.name == 'stat' and (self._pending_stat or len(res.tool_calls) != 1):
+                    result = 'Error: request one stat increase at a time, by itself'
                 elif tc.name in ('walk', 'go_to_exit') and res.kind in ('reply', 'npc_range'):
                     if res.kind == 'npc_range' and self._walk_turn is not None:
                         result = 'Error: a walk is already in progress'
@@ -1239,6 +1275,12 @@ class NpcBot:
                 results[tc.id] = result
                 if result.startswith(('Error', 'BLOCKED')):
                     continue
+                if tc.name == 'stat':
+                    stat = tc.arguments['stat_name'].lower()
+                    self._pending_stat = PendingStat(
+                        stat, getattr(client.player, STAT_FIELDS[stat]),
+                        res.channel, res.sender, time.monotonic() + 5)
+                    return  # Do not announce success before a server update.
                 if tc.name == 'say':
                     spoken.append(str(tc.arguments.get('message', '')))
                 elif tc.name in QUERY_TOOLS:
@@ -1341,7 +1383,7 @@ class NpcBot:
                                or seg in BACKGROUND_TOOLS)
                           and res.kind != 'afterthought'
                           and not self._dialog
-                          and seg not in COMBAT_TOOLS | DIALOG_TOOLS | {'use'}
+                          and seg not in COMBAT_TOOLS | DIALOG_TOOLS | {'use', 'stat'}
                           and (seg in ('say', 'whisper') or any(
                               t['function']['name'] == seg for t in res.tools or []))):
                         if seg == 'walk' and res.kind == 'reply':
@@ -1442,6 +1484,7 @@ class NpcBot:
             self._relogin = False
             self._dialog = None
             self._walk_turn = None
+            self._pending_stat = None
             self._reset_combat_summary()
             if _TOOLS_AVAILABLE:
                 self._combat_beings.update(
@@ -1524,6 +1567,7 @@ class NpcBot:
                 except Exception as e:
                     log.error('Event handler error: %s', e, exc_info=True)
 
+            self._check_stat_result()
             self._dispatch_pending()
             self._drain_results()
             if self._offline:

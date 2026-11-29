@@ -33,7 +33,7 @@ EMOTES = {
 }
 
 # Commands safe for a social NPC. Excludes anything that can move items
-# or zeny to another character (trade/drop/buy/sell), stats,
+# or zeny to another character (trade/drop/buy/sell),
 # 'online' (its packet polling would eat chat events meant for the
 # main loop), and 'follow' (which could drag the NPC across maps).
 # Commands safe for a social NPC. 'say' is deliberately absent: the
@@ -41,7 +41,7 @@ EMOTES = {
 # only produced empty say({}) calls roughly half the time.
 DEFAULT_TOOL_ALLOW = [
     'emote', 'sit', 'stand', 'face', 'walk', 'pickup', 'equip', 'use',
-    'respawn', 'party_reply', 'state', 'inventory', 'map', 'remember',
+    'respawn', 'party_reply', 'state', 'stat', 'inventory', 'map', 'remember',
     'attack', 'hunt', 'stop_attack',
     'reachable_exits', 'go_to_exit',
     'npc', 'npc_next', 'npc_close', 'npc_choose', 'npc_input_str',
@@ -49,6 +49,8 @@ DEFAULT_TOOL_ALLOW = [
 ]
 
 COMBAT_TOOLS = {'attack', 'hunt', 'stop_attack'}
+STAT_FIELDS = {'str': 'str_', 'agi': 'agi', 'vit': 'vit', 'int': 'int_',
+               'dex': 'dex', 'luk': 'luk'}
 EXIT_TOOLS = {'reachable_exits', 'go_to_exit'}
 DIALOG_TOOLS = {'npc', 'npc_next', 'npc_close', 'npc_choose',
                 'npc_input_str', 'npc_input_int'}
@@ -188,7 +190,16 @@ def build_tool_specs(allow: list[str] | None,
             }
         elif name in _SPECS:
             spec = _SPECS[name]
-            if name == 'attack':
+            if name == 'stat':
+                spec = dict(spec, description=(
+                    'Raise one base attribute by one level, spending status points. '
+                    'Call alone for a player request, not to inspect stats. '
+                    'The server must confirm the change.'),
+                    parameters={'type': 'object', 'additionalProperties': False,
+                                'properties': {'stat_name': {'type': 'string',
+                                                             'enum': list(STAT_FIELDS)}},
+                                'required': ['stat_name']})
+            elif name == 'attack':
                 spec = dict(spec, description='Attack a visible monster '
                             'by its block ID. Cannot attack players.')
         elif name in EXIT_TOOLS:
@@ -285,6 +296,20 @@ def run_tool(client, name: str, args: dict, *, channel: str,
         if remember is None:
             return 'Error: memory disabled'
         return remember(args.get('fact', ''), args.get('about', ''))
+
+    if name == 'stat':
+        stat = args.get('stat_name')
+        if (set(args) != {'stat_name'} or not isinstance(stat, str)
+                or stat.lower() not in STAT_FIELDS):
+            return 'Error: choose one stat: str, agi, vit, int, dex, luk'
+        stat = stat.lower()
+        current = getattr(client.player, STAT_FIELDS[stat])
+        if current <= 0:
+            return 'Error: current base stat not known yet'
+        cost = (current + 9) // 10 + 1
+        if client.player.status_point < cost:
+            return f'Error: raising {stat.upper()} requires {cost} status points'
+        args = {'stat_name': stat}
 
     if name == 'say':
         message = clean_reply(str(args.get('message', '')),
@@ -400,6 +425,8 @@ def run_tool(client, name: str, args: dict, *, channel: str,
                   else execute_tool_command(client, cmd, args))
         if name == 'use':
             return f'Requested use of {item_name(item.name_id)} at index {index}.'
+        if name == 'stat':
+            return f'Requested a one-level increase in {stat.upper()}.'
         if was_attacking:
             # A stand request also cancels the server's continuous attack.
             client.stand()

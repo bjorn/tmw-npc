@@ -32,6 +32,10 @@ _ACTION_VERBS = {
 def requested_action(text: str, char_name: str) -> tuple:
     text = re.sub(r'^' + re.escape(char_name) + r'\b[\s,:!]*', '',
                   text.strip(), flags=re.I).casefold()
+    if re.match(r'(?:please\s+)?(?:raise|increase|boost)\s+(?:your\s+)?'
+                r'(?:str|strength|agi|agility|vit|vitality|int|intelligence|'
+                r'dex|dexterity|luk|luck|stats?)\b', text):
+        return ('stat',)
     match = re.match(r'(?:please\s+)?(' + '|'.join(_ACTION_VERBS) + r')\b', text)
     return _ACTION_VERBS[match[1]] if match else ()
 
@@ -39,7 +43,7 @@ def requested_action(text: str, char_name: str) -> tuple:
 _COMMAND_TEXT = re.compile(
     r'(?:^|\s)/[a-z][\w-]*(?=\s|$)|'
     r'\b(?:npc(?:_\w+)?|walk|go_to_exit|reachable_exits|map|state|inventory|'
-    r'attack|hunt|stop_attack|equip|use|emote|trade(?:_\w+)?|remember|say|whisper|'
+    r'attack|hunt|stop_attack|equip|use|stat|emote|trade(?:_\w+)?|remember|say|whisper|'
     r'pickup|sit|stand|face|respawn|party_reply)\s*(?:\(|\{|[a-z_]+\s*=)|'
     r'<(?:tool_call|function|parameter)[=>]', re.I)
 

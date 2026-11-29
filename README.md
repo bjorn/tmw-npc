@@ -92,6 +92,9 @@ See `npc-config.example.json` for every option. Highlights:
 - `use` activates one carried usable item by exact `name` or inventory `index`
   during a direct reply. It is separate from `equip`; the game server
   decides whether the item takes effect.
+- `stat` raises a base attribute by one level in a direct reply. For
+  example, "Inferious, raise your LUK to 6" requests one increase.
+  Success is reported only after the server updates the attribute.
 - `reachable_exits` lists warp tiles reachable on the current map,
   with labels, destination maps, and arrival coordinates when the
   installed game client and map data provide them;

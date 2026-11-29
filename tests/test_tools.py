@@ -53,7 +53,8 @@ class StubClient:
         self.player = SimpleNamespace(x=50, y=50, map_name='test',
                                       hp=50, max_hp=100, base_level=2,
                                       base_exp=40, next_base_exp=100,
-                                      zeny=135, status_point=60)
+                                      zeny=135, status_point=60,
+                                      str_=5, agi=5, vit=5, int_=5, dex=5, luk=5)
         self._auto_attack_target = 0
         self._hunt_type = ''
         self.beings = {}
@@ -423,6 +424,7 @@ class HandleResultTest(unittest.TestCase):
         bot.password = None
         bot.client = StubClient()
         bot._last_zeny = bot.client.player.zeny
+        bot._pending_stat = None
         bot._walk_turn = None
         bot._walk_sequence = 0
         bot._dialog = None
@@ -450,6 +452,49 @@ class HandleResultTest(unittest.TestCase):
         bot._results = queue.Queue()
         bot._llm_pending = 0
         return bot
+
+    def test_stat_request_waits_for_server_confirmation(self):
+        bot = self._bot()
+        packets = []
+        bot.client.map_conn.send_packet = packets.append
+        res = self._text_result(user_text='Npc: increase your LUK to 6',
+                                reply='I raised LUK.', tools=bot.tools,
+                                tool_calls=[ToolCall(id='stat', name='stat',
+                                                     arguments={'stat_name': 'luk'})])
+        bot._handle_result(res)
+        bot._check_stat_result()
+        self.assertEqual(packets, [struct.pack('<HHB', 0xbb, 0x12, 0)])
+        self.assertFalse(bot.client.calls)
+        bot.client.player.luk = 6
+        bot.client.player.status_point = 58
+        bot._check_stat_result()
+        bot._check_stat_result()
+        self.assertEqual(bot.client.calls, [('whisper', 'Alice',
+                         'LUK increased from 5 to 6. 58 status points left.')])
+
+    def test_stat_timeout_does_not_resend_or_claim_success(self):
+        bot = self._bot()
+        packets = []
+        bot.client.map_conn.send_packet = packets.append
+        res = self._text_result(reply='', tools=bot.tools, tool_calls=[
+            ToolCall(id='stat', name='stat', arguments={'stat_name': 'int'})])
+        bot._handle_result(res)
+        bot._pending_stat.deadline = 0
+        bot._check_stat_result()
+        self.assertEqual(len(packets), 1)
+        self.assertIn('could not confirm', bot.client.calls[-1][-1])
+
+    def test_stat_refuses_invalid_or_unaffordable_requests(self):
+        bot = self._bot()
+        bot.client.player.status_point = 1
+        packets = []
+        bot.client.map_conn.send_packet = packets.append
+        for args in ({'stat_name': 'luk'}, {'stat_name': 'speed'},
+                     {'stat_name': 'luk', 'amount': 20}):
+            self.assertTrue(run_tool(bot.client, 'stat', args, channel='public',
+                                     sender='Alice', cfg=bot.cfg).startswith('Error:'))
+        self.assertFalse(packets)
+        self.assertNotIn('stat', [t['function']['name'] for t in bot._background_tools()])
 
     def test_gold_events_use_packet_order_not_final_batch_balance(self):
         bot = self._bot()
