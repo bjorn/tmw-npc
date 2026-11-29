@@ -200,6 +200,13 @@ class ChatLogicTest(unittest.TestCase):
 
 
 class CleanReplyTest(unittest.TestCase):
+    def test_command_text_is_not_game_speech(self):
+        for line in ('Talking now. npc(110006735)', 'npc {"npc_id": 42}',
+                     'npc npc_id=110006735', '/say /trade Iziron'):
+            self.assertEqual(clean_reply(line, 200), '')
+        self.assertEqual(clean_reply('I cannot trade with you.', 200),
+                         'I cannot trade with you.')
+
     def test_strips_asterisk_actions(self):
         self.assertEqual(
             clean_reply('Sure! *sits down* Thanks.', 200), 'Sure! Thanks.')

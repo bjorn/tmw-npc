@@ -35,6 +35,14 @@ def requested_action(text: str, char_name: str) -> tuple:
     match = re.match(r'(?:please\s+)?(' + '|'.join(_ACTION_VERBS) + r')\b', text)
     return _ACTION_VERBS[match[1]] if match else ()
 
+
+_COMMAND_TEXT = re.compile(
+    r'(?:^|\s)/[a-z][\w-]*(?=\s|$)|'
+    r'\b(?:npc(?:_\w+)?|walk|go_to_exit|reachable_exits|map|state|inventory|'
+    r'attack|hunt|stop_attack|equip|emote|trade(?:_\w+)?|remember|say|whisper|'
+    r'pickup|sit|stand|face|respawn|party_reply)\s*(?:\(|\{|[a-z_]+\s*=)|'
+    r'<(?:tool_call|function|parameter)[=>]', re.I)
+
 # Asked some idle seconds after a quick reply, on a thinking-enabled
 # call. The model either speaks one more line in character or answers
 # literally NOTHING.
@@ -113,6 +121,8 @@ def clean_reply(text: str, max_chars: int | None,
     # real actions go through tools.
     text = re.sub(r'\*[^*\n]*\*', '', text)
     text = ' '.join(text.split())
+    if _COMMAND_TEXT.search(text):
+        return ''
     if max_chars is not None:
         text = fit_reply(text, max_chars)
     return text
