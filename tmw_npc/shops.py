@@ -61,6 +61,7 @@ class Shop:
     quote: str = ''
     item_id: int = 0
     min_unit_gp: int = 0
+    agent_sequence: int | None = None
 
     def current_count(self, client):
         return sum(i.amount for i in client.inventory.values() if i.name_id == self.item_id)

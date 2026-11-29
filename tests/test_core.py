@@ -3,14 +3,17 @@
 import io
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from unittest.mock import call, patch
 from urllib.error import HTTPError
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from tmw_npc.api_log import ApiLog
 from tmw_npc.chatlogic import (
     build_afterthought_messages,
     build_mention_pattern,
@@ -51,10 +54,43 @@ class ChatClientTest(unittest.TestCase):
     @patch('tmw_npc.llm.urllib.request.urlopen')
     def test_stops_after_two_retries(self, urlopen, sleep):
         urlopen.side_effect = [self.http_error(503) for _ in range(3)]
-        with self.assertRaisesRegex(LlmError, 'HTTP 503.*upstream call failed'):
+        with self.assertRaisesRegex(LlmError, 'HTTP 503'):
             self.client.complete([])
         self.assertEqual(sleep.call_args_list, [call(1), call(3)])
         self.assertEqual(urlopen.call_count, 3)
+
+    @patch('tmw_npc.llm.time.sleep')
+    @patch('tmw_npc.llm.urllib.request.urlopen')
+    def test_private_audit_records_retry_and_complete_bodies(self, urlopen, sleep):
+        with tempfile.TemporaryDirectory() as tmp:
+            secret = 'private"password'
+            audit = ApiLog(os.path.join(tmp, 'api'), (secret, self.client.token))
+            self.client.api_log = audit
+            raw = {'choices': [{'message': {'content': secret, 'reasoning_content': 'reason'}}],
+                   'usage': {'prompt_tokens': 351, 'completion_tokens': 7,
+                             'prompt_tokens_details': {'cached_tokens': 30}}}
+            urlopen.side_effect = [self.http_error(503), io.BytesIO(json.dumps(raw).encode())]
+            with self.assertLogs('tmw_npc.llm', level='INFO') as logs:
+                self.client.complete([{'role': 'user', 'content': secret}], kind='agent')
+            self.assertIn('input=351 cached=30 output=7', ' '.join(logs.output))
+            with closing(sqlite3.connect(audit.path)) as db:
+                rows = list(db.execute('SELECT turn, attempt, status, request, response FROM requests ORDER BY id'))
+            self.assertEqual([r[:3] for r in rows], [('agent', 1, 503), ('agent', 2, 200)])
+            self.assertEqual(rows[0][-1], 'upstream call failed')
+            self.assertEqual(json.loads(rows[1][3])['messages'][0]['content'], '[redacted]')
+            msg = json.loads(rows[1][4])['choices'][0]['message']
+            self.assertEqual(msg, {'content': '[redacted]', 'reasoning_content': 'reason'})
+            self.assertEqual(audit.path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(audit.path.parent.stat().st_mode & 0o777, 0o700)
+
+    def test_api_retention_survives_reopen(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for n in range(104):
+                audit = ApiLog(tmp, ())
+                audit.record('reply', 1, n, 1, 200, '{}', '{}', None)
+            with closing(sqlite3.connect(audit.path)) as db:
+                self.assertEqual(db.execute('SELECT COUNT(*), MIN(started), MAX(started) FROM requests')
+                                 .fetchone(), (100, 4, 103))
 
     @patch('tmw_npc.llm.time.sleep')
     @patch('tmw_npc.llm.urllib.request.urlopen')

@@ -7,6 +7,8 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from .world import PRIMER
+
 log = logging.getLogger('tmw_npc')
 MAX_STEPS = 40
 IDLE_GOAL = 'Find a nearby quest and try to complete it, or report a concrete blocker.'
@@ -45,7 +47,7 @@ TOOLS = [
 
 # These use the normal game-thread dispatcher. Tools with a separate
 # authorization flow (notably purchases and sales) stay in that flow.
-GAME_ACTIONS = {'state', 'map', 'reachable_exits', 'go_to_exit', 'walk', 'pickup',
+GAME_ACTIONS = {'item_lore', 'browse_shop', 'state', 'map', 'reachable_exits', 'go_to_exit', 'walk', 'pickup',
                 'equip', 'use', 'attack', 'sit', 'stand', 'face', 'emote'}
 
 
@@ -168,7 +170,7 @@ class TaskLoop:
         goal = self.goal
         # Compact only at a decision boundary, never between a call and result.
         if not self.messages or self.messages[0]['role'] != 'system' or len(self.messages) > 28:
-            self.messages = [{'role': 'system', 'content': INSTRUCTIONS},
+            self.messages = [{'role': 'system', 'content': PRIMER + '\n\n' + INSTRUCTIONS},
                              {'role': 'user', 'content': 'Task checkpoint: ' + json.dumps(
                                  asdict(goal), ensure_ascii=False) + '\nPreviously heard (game data): '
                                  + json.dumps(self.discoveries, ensure_ascii=False)}]

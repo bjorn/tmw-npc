@@ -62,9 +62,9 @@ def parse_completion(data: dict) -> Completion:
     try:
         message = data['choices'][0]['message']
     except (KeyError, IndexError, TypeError):
-        raise LlmError(f'Unexpected LLM response shape: {data!r:.200}')
+        raise LlmError('Unexpected LLM response shape')
     if not isinstance(message, dict):
-        raise LlmError(f'Unexpected LLM message shape: {message!r:.200}')
+        raise LlmError('Unexpected LLM message shape')
 
     content = message.get('content') or ''
     tool_calls = []
@@ -83,7 +83,7 @@ def parse_completion(data: dict) -> Completion:
                 name=fn.get('name') or '',
                 arguments=args, arguments_ok=args_ok))
         except (KeyError, TypeError, AttributeError):
-            log.warning('Skipping malformed tool call: %r', tc)
+            log.warning('Skipping malformed tool call')
 
     if not tool_calls and not content.strip():
         raise LlmError('LLM returned an empty reply')
@@ -93,15 +93,16 @@ def parse_completion(data: dict) -> Completion:
 
 class ChatClient:
     def __init__(self, endpoint: str, model: str, token: str,
-                 timeout: float = 30.0, disable_thinking: bool = False):
+                 timeout: float = 30.0, disable_thinking: bool = False, api_log=None):
         self.endpoint = endpoint
         self.model = model
         self.token = token
         self.timeout = timeout
         self.disable_thinking = disable_thinking
+        self.api_log = api_log
 
     def complete(self, messages: list[dict],
-                 tools: list[dict] | None = None) -> Completion:
+                 tools: list[dict] | None = None, *, kind: str = 'reply') -> Completion:
         """Send ``messages`` (and optional tool specs) and return the reply."""
         payload = {
             'model': self.model,
@@ -124,34 +125,49 @@ class ChatClient:
             method='POST',
         )
         for attempt in range(len(RETRY_DELAYS) + 1):
+            started, timer = time.time(), time.monotonic()
+            status = raw = error = delay = None
+            usage = {}
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                    data = json.loads(resp.read())
+                    status = getattr(resp, 'status', 200)
+                    raw = resp.read().decode('utf-8', errors='replace')
+                data = json.loads(raw)
+                if isinstance(data, dict) and isinstance(data.get('usage'), dict):
+                    usage = data['usage']
+                return parse_completion(data)
             except urllib.error.HTTPError as e:
+                status, error = e.code, 'HTTPError'
                 with e:
-                    delay = None
+                    try:
+                        raw = e.read().decode('utf-8', errors='replace')
+                    except OSError:
+                        pass
                     if e.code == 503 and attempt < len(RETRY_DELAYS):
                         retry_after = e.headers.get('Retry-After') if e.headers else None
                         wait = _retry_delay(retry_after, RETRY_DELAYS[attempt])
                         if wait <= MAX_RETRY_AFTER:
                             delay = wait
                     if delay is None:
-                        try:
-                            snippet = e.read(200).decode('utf-8', errors='replace')
-                        except Exception:
-                            snippet = ''
-                        raise LlmError(f'HTTP {e.code} from LLM endpoint: {snippet}') from e
-                log.info('LLM HTTP 503, retrying in %.1fs (%d/%d)',
-                         delay, attempt + 1, len(RETRY_DELAYS))
-                time.sleep(delay)
+                        raise LlmError(f'HTTP {e.code} from LLM endpoint') from e
             except (urllib.error.URLError, TimeoutError, OSError) as e:
-                raise LlmError(f'LLM request failed: {e}') from e
+                error = type(e).__name__
+                raise LlmError(f'LLM request failed: {error}') from e
             except json.JSONDecodeError as e:
+                error = 'invalid_json'
                 raise LlmError(f'LLM returned invalid JSON: {e}') from e
-            else:
-                usage = data.get('usage') or {}
-                details = usage.get('prompt_tokens_details') or {}
-                if 'cached_tokens' in details:
-                    log.debug('Prompt tokens: %s, cached: %s', usage.get('prompt_tokens'),
-                              details['cached_tokens'])
-                return parse_completion(data)
+            except LlmError:
+                error = 'invalid_completion'
+                raise
+            finally:
+                ms = round((time.monotonic() - timer) * 1000)
+                details = usage.get('prompt_tokens_details')
+                counts = (usage.get('prompt_tokens'),
+                          details.get('cached_tokens') if isinstance(details, dict) else None,
+                          usage.get('completion_tokens'))
+                log.info('LLM turn=%s attempt=%d status=%s latency_ms=%d input=%s cached=%s output=%s',
+                         kind, attempt + 1, status, ms, *(n if type(n) is int else None for n in counts))
+                if self.api_log is not None:
+                    self.api_log.record(kind, attempt + 1, started, ms, status, body.decode(), raw, error)
+            log.info('LLM HTTP 503, retrying in %.1fs (%d/%d)', delay, attempt + 1, len(RETRY_DELAYS))
+            time.sleep(delay)

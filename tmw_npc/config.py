@@ -38,6 +38,7 @@ DEFAULTS: dict = {
     'llm_model': 'Qwen/Qwen3.6-35B-A3B-FP8',
     'llm_token_env': 'HETZNER_INFERENCE_TOKEN',
     'llm_timeout': 30.0,
+    'api_debug_log': True,
     # Send chat_template_kwargs.enable_thinking=false. On by default:
     # reasoning traces only slow a chat NPC down.
     'llm_disable_thinking': True,

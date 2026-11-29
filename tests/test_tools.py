@@ -819,6 +819,40 @@ class HandleResultTest(unittest.TestCase):
         bot._tick_agent()
         self.assertTrue(bot._slow_jobs.empty())
 
+    def test_planner_browses_and_remembers_shop_without_trading(self):
+        bot, c, packets, npc_id = self._planning_bot()
+        job = self._decide(bot, 'browse_shop', shop='Vincent', list='buy')
+        self.assertIn('shared, persistent tile-based RPG', job.messages[0]['content'])
+        self.assertEqual(bot.agent.waiting, 'shop')
+        bot.handle_event('shop_choice', SimpleNamespace(npc_id=npc_id))
+        bot.handle_event('shop_buy_list', SimpleNamespace(items=[SimpleNamespace(price=23, name_id=819)]))
+        self.assertEqual(bot.agent.waiting, '')
+        self.assertIn('23', bot.agent.goal.observations[-1])
+        self.assertFalse(any(p[:2] in (b'\xc8\x00', b'\xc9\x00', b'\x8c\x00') for p in packets))
+        with patch('tmw_npc.npc.load_collision', return_value=SimpleNamespace(title='Indoor Market')):
+            self.assertIn('Map data: Indoor Market (town)', bot._place_context())
+            self.assertIn('Vincent opened a shop', bot._place_context())
+            c.player.map_name = 'elsewhere'
+            self.assertNotIn('Vincent', bot._place_context())
+
+    def test_item_notes_respect_private_goal(self):
+        bot, c, packets, npc_id = self._planning_bot()
+        bot.agent.begin('Find powder', 'town', 'Alice', 'whisper')
+        bot.agent.observe('Vincent said: Bring Diamond Powder.')
+        with patch('tmw_npc.npc.describe_item', return_value='Client description: white powder.'):
+            for sender, channel in [('Alice', 'public'), ('Bob', 'whisper')]:
+                self.assertNotIn('Bring Diamond', bot._item_lore({'item': 'Diamond Powder'}, sender, channel))
+            self.assertIn('Bring Diamond', bot._item_lore({'item': 'Diamond Powder'}, 'Alice', 'whisper'))
+
+    def test_player_preempts_planner_shop_lookup(self):
+        bot, c, packets, npc_id = self._planning_bot()
+        self._decide(bot, 'browse_shop', shop='Vincent', list='sell')
+        with patch.object(c, 'quit_cleanly'):
+            bot._queue_text('p:Alice', 'public', 'Alice', 'wait')
+        self.assertIsNone(bot._shop)
+        self.assertFalse(bot.agent.waiting)
+        self.assertFalse(any(p[:2] == b'\xc9\x00' for p in packets))
+
     def test_player_interruption_cancels_stale_agent_menu_without_selecting_option(self):
         bot, c, packets, npc_id = self._planning_bot()
         c.player.x = 3

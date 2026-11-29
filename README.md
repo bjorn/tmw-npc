@@ -74,8 +74,35 @@ or restart the next decision gets a fresh view of the world.
 Each decision resends the current transcript with stable instructions and tool
 schemas. New decisions append calls, results and game updates; a long task
 compacts at a decision boundary. This supports provider-side prefix reuse
-without requiring it. `--verbose` logs cached prompt tokens when the endpoint
-reports them.
+without requiring it. Both chat and quest decisions get a short adventurer's
+primer. Place titles come from TMX data; previous visits to shops are learned
+from actual interactions. `item_lore` looks up client descriptions and matching
+recorded quest notes. Price lists come from `browse_shop`, not item flavor text.
+The planner can browse privately but cannot send a purchase or sale.
+
+## Inference diagnostics
+
+Each HTTP attempt logs turn type, latency in milliseconds, HTTP status and
+provider-reported input, cached and output tokens at INFO. Missing counts
+are unknown, not zero. `api_debug_log` (default `true`) also keeps the latest
+100 completed attempts across workers and restarts in
+`${XDG_STATE_HOME:-~/.local/state}/tmw-npc/api/requests.sqlite3`.
+This private database contains request and response bodies, including whispers,
+memory, tool arguments and any reasoning text returned by the provider. It
+does not store HTTP headers. The configured API token and game password are
+redacted. Setting `api_debug_log` to `false` stops new captures without deleting
+old ones. Existing chat and NPC journals are unaffected.
+
+For a measured prompt-size baseline, run:
+
+```bash
+sqlite3 -readonly "${XDG_STATE_HOME:-$HOME/.local/state}/tmw-npc/api/requests.sqlite3" \
+  "SELECT turn, count(*), round(avg(json_extract(response,'$.usage.prompt_tokens'))) FROM requests WHERE status=200 AND json_valid(response) AND json_type(response,'$.usage.prompt_tokens')='integer' GROUP BY turn;"
+```
+
+To inspect the most recent exchange privately, query `SELECT request, response
+FROM requests ORDER BY id DESC LIMIT 1` in the same database. Retries each
+have their own row; a transport failure may have no response.
 
 ## Setup
 

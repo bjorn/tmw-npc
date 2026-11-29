@@ -12,6 +12,7 @@ Usage:
 
 import argparse
 import logging
+import os
 import queue
 import random
 import re
@@ -20,15 +21,18 @@ import threading
 import time
 from collections import Counter, deque
 from dataclasses import dataclass, field, replace
+from xml.etree.ElementTree import ParseError
 
 from tmw_mcp.bot import run_auto_behaviors
 from tmw_mcp.credentials import load_credentials, password_for_safety_check
 from tmw_mcp.game import GameClient, SP_ZENY
 from tmw_mcp.items import item_name
+from tmw_mcp.maps import load_collision
 from tmw_mcp.monsters import being_display_name, monster_name
 from tmw_mcp.packets import build_drop_item
 
 from .agent import GAME_ACTIONS, IDLE_GOAL, MAX_STEPS, TOOLS as AGENT_TOOLS, TaskLoop
+from .api_log import ApiLog
 from .chatlogic import (
     BUILTIN_IGNORED_SENDERS,
     build_afterthought_messages,
@@ -50,6 +54,13 @@ from .llm import ChatClient, Completion, LlmError
 from .memory import Memory
 from .ratelimit import RateLimiter
 from .shops import DEFAULT_SPEND_LIMIT, SHOP_RANGE, SHOP_TIMEOUT, SHOP_TOOLS, Shop, authorized_limit, matches_item, sale_warning
+from .world import PRIMER
+
+try:
+    from tmw_mcp.items import describe_item
+except ImportError:
+    def describe_item(selector):
+        return 'Client item descriptions unavailable; update tmw-mcp.'
 
 try:
     from tmw_mcp.items import item_weight, load_text, pickup_weight_text, stack_weight_text
@@ -217,7 +228,7 @@ class NpcBot:
         self.char_name = cfg['char_name']
         self.persona_prompt = build_system_prompt(
             resolve_system_prompt(cfg), self.char_name)
-        self.system_prompt = self.persona_prompt
+        self.system_prompt = self.persona_prompt + '\n\n' + PRIMER + '\n\n'
         self.system_prompt += (
             'Write one short chat line. Summarize long lists rather than '
             'using the whole budget. Answer the current speaker in your own '
@@ -255,10 +266,15 @@ class NpcBot:
         self.rate = RateLimiter(
             min_interval=cfg['min_reply_interval'],
             sender_cooldown=cfg['sender_cooldown'])
+        self.password = password_for_safety_check(cfg['credentials_file'])
+        token = llm_token(cfg)
+        state = os.environ.get('XDG_STATE_HOME') or os.path.expanduser('~/.local/state')
+        api_log = (ApiLog(os.path.join(state, 'tmw-npc', 'api'), (self.password, token))
+                   if cfg.get('api_debug_log', True) else None)
         self.llm = ChatClient(
             endpoint=cfg['llm_endpoint'],
             model=cfg['llm_model'],
-            token=llm_token(cfg),
+            token=token, api_log=api_log,
             timeout=cfg['llm_timeout'],
             disable_thinking=cfg['llm_disable_thinking'])
         # The afterthought pass thinks slowly on its own thread so a
@@ -268,11 +284,10 @@ class NpcBot:
             self.llm_slow = ChatClient(
                 endpoint=cfg['llm_endpoint'],
                 model=cfg['llm_model'],
-                token=llm_token(cfg),
+                token=token, api_log=api_log,
                 timeout=cfg['afterthought_timeout'],
                 disable_thinking=False)
 
-        self.password = password_for_safety_check(cfg['credentials_file'])
         if cfg.get('agent_enabled') and self.tools:
             path = cfg.get('agent_file')
             if path is None and cfg.get('memory_file'):
@@ -677,6 +692,8 @@ class NpcBot:
             self._dialog = None
             client._reset_npc_dialog()
             self._record_recent_event(f'{dialog.label} is a shopkeeper.')
+            if self.agent:
+                self.agent.learn(f'On {client.player.map_name}: {dialog.label} opened a shop.')
             if dialog.request and dialog.request.kind == 'agent':
                 if self._current_agent_request(dialog.request):
                     self._agent_wake(f'{dialog.label} is a shopkeeper. No trade was made.')
@@ -710,7 +727,10 @@ class NpcBot:
             self.client._reset_npc_dialog()
         self._record_recent_event(text)
         log.info('Shop: %s', text)
-        self._shop_reply(shop.channel, shop.sender, text)
+        if shop.agent_sequence is None:
+            self._shop_reply(shop.channel, shop.sender, text)
+        elif self.agent and self.agent.sequence == shop.agent_sequence and self.agent.waiting == 'shop':
+            self._agent_wake(text)
         if reconnect:
             # Price lists and transaction replies do not identify the request.
             self._relogin = True
@@ -740,6 +760,10 @@ class NpcBot:
         count = args.get('count', 0)
         shop = Shop(action, side, npc.name, npc.block_id, res.channel, res.sender,
                     item.strip(), count)
+        if res.kind == 'agent':
+            if action != 'browse_shop':
+                return 'Error: planner shop interactions are read-only'
+            shop.agent_sequence = self.agent.sequence
         if self.password and self.password in shop.item:
             return 'Error: invalid item'
         if action == 'sell':
@@ -802,6 +826,8 @@ class NpcBot:
                               reconnect=shop.phase != 'approach' or event.startswith('npc_'))
             return False
         if event == 'shop_choice' and shop.phase == 'choice' and packet.npc_id == shop.npc_id:
+            if self.agent:
+                self.agent.learn(f'On {client.player.map_name}: {shop.label} opened a shop.')
             shop.phase = 'list'
             shop.deadline = time.monotonic() + SHOP_TIMEOUT
             if shop.side == 'buy':
@@ -821,6 +847,8 @@ class NpcBot:
             return True
         if event == f'shop_{shop.side}_result' and shop.phase == 'result':
             verb = 'Bought' if shop.side == 'buy' else 'Sold'
+            if not packet.fail and self.agent:
+                self.agent.learn(f'On {client.player.map_name}: {verb} {shop.quote}.')
             self._finish_shop(f'Server rejected {shop.side}: {shop.quote}.' if packet.fail
                               else f'{verb} {shop.quote}.')
             return True
@@ -1125,6 +1153,9 @@ class NpcBot:
         a = self.agent
         if a.waiting in ('arrival', 'pickup') and self.client:
             self.client._cancel_path()
+        if self._shop and self._shop.agent_sequence == a.sequence:
+            self._finish_shop('Price lookup interrupted; no transaction sent.',
+                              reconnect=self._shop.phase != 'approach')
         if a.waiting == 'attack':
             self._agent_stop_attack()
         a.sequence += 1
@@ -1282,6 +1313,7 @@ class NpcBot:
             f'{item_name(i.name_id)} x{i.amount} #{i.block_id} at ({i.x},{i.y})'
             for i in self.client.nearby_items(15)[:24])
         view += f'\nCarried weight: {load_text(p.weight, p.max_weight)}.'
+        view += '\n' + self._place_context()
         messages = a.decision(view)
         requires = {'listen': 'npc', 'approach': 'walk', 'inspect_inventory': 'inventory'}
         tools = [t for t in AGENT_TOOLS if t['function']['name'] not in requires
@@ -1369,6 +1401,12 @@ class NpcBot:
             outcome = run_tool(c, 'inventory', {}, channel='', sender='', cfg=self.cfg)[:2000]
             if not outcome:
                 outcome = 'Inventory is empty.'
+        elif call.name == 'browse_shop':
+            outcome = self._start_shop('browse_shop', args, res)
+            if self._shop:
+                a.waiting, a.deadline = 'shop', self._shop.deadline + 60
+        elif call.name == 'item_lore':
+            outcome = self._item_lore(args, goal.sender, goal.channel)
         elif call.name in GAME_ACTIONS:
             outcome = self._agent_action(call)
         elif len(matches) == 1:
@@ -1488,7 +1526,7 @@ class NpcBot:
         comp = Completion(content='')
         err = ''
         try:
-            comp = llm.complete(job.messages, tools=job.tools)
+            comp = llm.complete(job.messages, tools=job.tools, kind=job.kind)
         except LlmError as e:
             log.warning('LLM %s error for %s: %s', job.kind, job.sender, e)
             err = str(e)
@@ -1692,6 +1730,37 @@ class NpcBot:
                 return True
         return False
 
+    def _place_context(self):
+        map_id = self.client.player.map_name
+        try:
+            cmap = load_collision(map_id) if map_id else None
+        except (OSError, ValueError, ParseError):
+            cmap = None
+        title = getattr(cmap, 'title', '')
+        text = f'Map data: {title or "no place title available"} ({map_id}).'
+        if self.agent:
+            notes = [note for note in self.agent.discoveries if note.startswith(f'On {map_id}: ')]
+            if notes:
+                text += ' Previously observed here: ' + '; '.join(notes[-3:])
+        return text
+
+    def _item_lore(self, args, sender, channel):
+        selector = args.get('item')
+        if not isinstance(selector, str) or not 1 <= len(selector.strip()) <= 120:
+            return 'Error: specify an exact item name or type ID'
+        selector = selector.strip()
+        key = item_name(int(selector)) if selector.isascii() and selector.isdecimal() else selector
+        notes = []
+        if self.agent:
+            notes.extend(self.agent.discoveries)
+            goal = self.agent.goal
+            if goal and (goal.channel != 'whisper' or
+                         (sender, channel) == (goal.sender, goal.channel)):
+                notes.extend([goal.evidence, *goal.observations])
+        related = list(dict.fromkeys(n for n in notes if key.casefold() in n.casefold()))
+        return describe_item(selector) + '\nRecorded notes mentioning this item: ' + (
+            '; '.join(related[-3:]) or 'none. Its quest use is not established by these notes.')
+
     def _prompt_context(self, sender: str, channel: str = 'public') -> str:
         """Extra context folded into the system message: what the
         character can see right now, plus remembered facts."""
@@ -1716,6 +1785,7 @@ class NpcBot:
                 f'base XP {p.base_exp}/{p.next_base_exp}; {combat}.',
                 f'Gold: {p.zeny} gp; unspent stat points: {p.status_point}.',
                 f'Carried weight: {load_text(p.weight, p.max_weight)}.',
+                self._place_context(),
             ]
             if _TOOLS_AVAILABLE:
                 nearby.append('Base stats: ' + ', '.join(
@@ -1993,7 +2063,9 @@ class NpcBot:
                         and res.kind != 'reply'):
                     results[tc.id] = f'Error: {tc.name} requires a direct reply'
                     continue
-                if tc.name in SHOP_TOOLS:
+                if tc.name == 'item_lore':
+                    result = self._item_lore(tc.arguments, res.sender, res.channel)
+                elif tc.name in SHOP_TOOLS:
                     result = self._start_shop(tc.name, tc.arguments, res)
                     if not result.startswith(('Error', 'BLOCKED')):
                         log.info('Shop: %s', result)

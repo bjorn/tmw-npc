@@ -5,6 +5,7 @@
     "llm_model": "Qwen/Qwen3.6-35B-A3B-FP8",
     "llm_token_env": "HETZNER_INFERENCE_TOKEN",
     "llm_timeout": 30,
+    "api_debug_log": true,
     "llm_disable_thinking": true,
     "afterthought": true,
     "afterthought_delay": 20,

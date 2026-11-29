@@ -42,7 +42,7 @@ EMOTES = {
 DEFAULT_TOOL_ALLOW = [
     'emote', 'sit', 'stand', 'face', 'walk', 'pickup', 'drop', 'equip', 'use',
     'respawn', 'party_reply', 'state', 'stat', 'inventory', 'map', 'remember',
-    'attack', 'hunt', 'stop_attack', 'browse_shop', 'buy', 'sell',
+    'attack', 'hunt', 'stop_attack', 'browse_shop', 'buy', 'sell', 'item_lore',
     'reachable_exits', 'go_to_exit',
     'npc', 'npc_next', 'npc_close', 'npc_choose', 'npc_input_str',
     'npc_input_int',
@@ -66,7 +66,7 @@ def is_npc(being) -> bool:
 
 # Commands whose results carry information the model may want to react
 # to; their outputs are fed back for one follow-up turn.
-QUERY_TOOLS = {'state', 'inventory', 'map', 'reachable_exits'}
+QUERY_TOOLS = {'state', 'inventory', 'map', 'reachable_exits', 'item_lore'}
 
 REMEMBER_SPEC = {
     'name': 'remember',
@@ -122,6 +122,11 @@ def build_tool_specs(allow: list[str] | None,
             continue
         if name in SHOP_TOOLS:
             spec = shop_spec(name)
+        elif name == 'item_lore':
+            spec = dict(name=name, description='Read client item description and related firsthand '
+                        'quest notes by exact display name or type ID. Not a live price.',
+                        parameters={'type': 'object', 'properties': {'item': {'type': 'string'}},
+                                    'required': ['item'], 'additionalProperties': False})
         elif name == 'remember':
             spec = dict(REMEMBER_SPEC)
         elif name == 'walk' and 'go_to_exit' in _SPECS:
