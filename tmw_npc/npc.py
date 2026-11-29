@@ -22,7 +22,7 @@ from dataclasses import dataclass, field, replace
 
 from tmw_mcp.bot import run_auto_behaviors
 from tmw_mcp.credentials import load_credentials, password_for_safety_check
-from tmw_mcp.game import GameClient
+from tmw_mcp.game import GameClient, SP_ZENY
 from tmw_mcp.items import item_name
 from tmw_mcp.monsters import being_display_name, monster_name
 
@@ -295,6 +295,12 @@ class NpcBot:
                   and data.amount > 0):
                 self._record_recent_event(
                     f'You received {data.amount} x {item_name(data.name_id)}.')
+            elif etype == 'stat' and data.sp_type == SP_ZENY:
+                delta = data.value - self._last_zeny
+                self._last_zeny = data.value
+                if delta:
+                    self._record_recent_event(
+                        f'Gold balance changed by {delta:+d} gp to {data.value} gp.')
         walk = self._walk_turn
         if walk and client is not None:
             if etype in ('map_change', 'map_server_change'):
@@ -971,6 +977,7 @@ class NpcBot:
                 f'Current game state: map {p.map_name} at ({p.x}, {p.y}); '
                 f'HP {p.hp}/{p.max_hp}; base level {p.base_level}; '
                 f'base XP {p.base_exp}/{p.next_base_exp}; {combat}.',
+                f'Gold: {p.zeny} gp; unspent stat points: {p.status_point}.',
             ]
             sex = AVATAR_SEX.get(_avatar_sex(client))
             if sex:
@@ -1416,6 +1423,7 @@ class NpcBot:
                     for bid, being in self.client.beings.items()
                     if is_monster(being))
             self.home = (self.client.player.x, self.client.player.y)
+            self._last_zeny = self.client.player.zeny
             # Fresh session: drop buffered input and conversation state.
             self.pending.clear()
             self.histories.clear()

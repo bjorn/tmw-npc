@@ -13,7 +13,7 @@ from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tmw_mcp.commands import TOOL_SPECS
-from tmw_mcp.game import GameClient
+from tmw_mcp.game import GameClient, SP_ZENY
 from tmw_mcp.maps import CollisionMap
 from tmw_mcp.packets import (InventoryAdd, NpcChoice, NpcClose, NpcMessage, NpcNext,
                              build_npc_click, build_npc_close,
@@ -51,7 +51,8 @@ class StubClient:
         self.account_id = 100
         self.player = SimpleNamespace(x=50, y=50, map_name='test',
                                       hp=50, max_hp=100, base_level=2,
-                                      base_exp=40, next_base_exp=100)
+                                      base_exp=40, next_base_exp=100,
+                                      zeny=135, status_point=60)
         self._auto_attack_target = 0
         self._hunt_type = ''
         self.beings = {}
@@ -396,6 +397,7 @@ class HandleResultTest(unittest.TestCase):
         bot.memory = None
         bot.password = None
         bot.client = StubClient()
+        bot._last_zeny = bot.client.player.zeny
         bot._walk_turn = None
         bot._walk_sequence = 0
         bot._dialog = None
@@ -423,6 +425,17 @@ class HandleResultTest(unittest.TestCase):
         bot._results = queue.Queue()
         bot._llm_pending = 0
         return bot
+
+    def test_gold_events_use_packet_order_not_final_batch_balance(self):
+        bot = self._bot()
+        bot.client.player.zeny = 1100
+        for value in (135, 1135, 1100):
+            bot.handle_event('stat', SimpleNamespace(sp_type=SP_ZENY, value=value))
+        self.assertEqual(list(bot._recent_events), [
+            'Gold balance changed by +1000 gp to 1135 gp.',
+            'Gold balance changed by -35 gp to 1100 gp.'])
+        self.assertIn('Gold: 1100 gp; unspent stat points: 60',
+                      bot._prompt_context('Alice'))
 
     def _text_result(self, reply='emote(speech) say Born in 1981.',
                      **kw):
