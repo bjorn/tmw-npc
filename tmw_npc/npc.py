@@ -108,6 +108,7 @@ class LlmJob:
     rounds: int = 0     # observation-tool follow-ups so far
     retries: int = 0    # re-asks after a garbled text reply
     walk_id: int = 0
+    generation: int = 0
 
 
 @dataclass
@@ -127,6 +128,7 @@ class LlmResult:
     retries: int = 0
     error: str = ''
     walk_id: int = 0
+    generation: int = 0
 
 
 @dataclass
@@ -163,8 +165,9 @@ class NpcBot:
     def __init__(self, cfg: dict):
         self.cfg = cfg
         self.char_name = cfg['char_name']
-        self.system_prompt = build_system_prompt(
+        self.persona_prompt = build_system_prompt(
             resolve_system_prompt(cfg), self.char_name)
+        self.system_prompt = self.persona_prompt
         self.system_prompt += (
             'Write one short chat line. Summarize long lists rather than '
             'using the whole budget. Answer the current speaker in your own '
@@ -222,6 +225,7 @@ class NpcBot:
         self._ambient = (deque(maxlen=cfg['ambient_lines'])
                          if cfg['ambient_lines'] else None)
         self._afterthoughts: dict[str, float] = {}  # key -> due time
+        self._generation = 0
         # Offline circuit breaker: N consecutive LLM errors logs the
         # character out; a periodic probe job brings it back online.
         self._llm_errors = 0
@@ -267,7 +271,8 @@ class NpcBot:
         if self._sender_ignored(sender) or not text:
             return
         # New input supersedes any reflection still pending.
-        self._afterthoughts.pop(key, None)
+        self._generation += 1
+        self._afterthoughts.clear()
         p = self.pending.get(key)
         if p is None:
             p = PendingReply(key=key, channel=channel, sender=sender,
@@ -849,7 +854,8 @@ class NpcBot:
             log.info('Asking LLM for %s reply to %s', p.channel, p.sender)
             self._enqueue_job(LlmJob(key=key, channel=p.channel,
                                      sender=p.sender, user_text=user_text,
-                                     messages=messages, tools=self.tools))
+                                     messages=messages, tools=self.tools,
+                                     generation=self._generation))
 
     def _run_job(self, llm: ChatClient, job: LlmJob) -> LlmResult:
         """Run one completion off-thread and package the result."""
@@ -868,7 +874,8 @@ class NpcBot:
             user_text=job.user_text, reply=comp.content, kind=job.kind,
             tool_calls=comp.tool_calls, message=comp.message,
             messages=job.messages, tools=job.tools, rounds=job.rounds,
-            retries=job.retries, error=err, walk_id=job.walk_id)
+            retries=job.retries, error=err, walk_id=job.walk_id,
+            generation=job.generation)
 
     def _llm_worker(self) -> None:
         """Serial worker: one HTTP request at a time off the game thread."""
@@ -903,14 +910,16 @@ class NpcBot:
             prefix, sender = key.split(':', 1)
             channel = 'whisper' if prefix == 'w' else 'public'
             messages = build_afterthought_messages(
-                self.system_prompt, history,
+                self.persona_prompt, history,
                 context=self._prompt_context(sender, channel),
                 use_tools=self.tools is not None)
             log.info('Pondering a follow-up for %s', sender)
             self._enqueue_job(LlmJob(
                 key=key, channel=channel, sender=sender,
                 user_text='', messages=messages, kind='afterthought',
-                tools=self._background_tools()), slow=True)
+                tools=[t for t in self._background_tools() or []
+                       if t['function']['name'] in QUERY_TOOLS] or None,
+                generation=self._generation), slow=True)
 
     def _send_reply(self, channel: str, sender: str, reply: str) -> bool:
         """Emit one line into the game. Returns True on success."""
@@ -1101,7 +1110,8 @@ class NpcBot:
         self._enqueue_job(LlmJob(
             key=res.key, channel=res.channel, sender=res.sender,
             user_text=res.user_text, messages=messages, kind=res.kind,
-            tools=res.tools, rounds=res.rounds, retries=res.retries + 1),
+            tools=res.tools, rounds=res.rounds, retries=res.retries + 1,
+            generation=res.generation),
             slow=res.kind in ('afterthought', 'chime'))
 
     def _handle_result(self, res: LlmResult) -> None:
@@ -1123,6 +1133,8 @@ class NpcBot:
         if client is None or client.map_conn is None:
             return
         if self._relogin:
+            return
+        if res.kind == 'afterthought' and res.generation != self._generation:
             return
         if res.kind == 'walk_result':
             walk = self._walk_turn
@@ -1150,6 +1162,7 @@ class NpcBot:
                 self._enqueue_job(LlmJob(
                     key=res.key, channel=res.channel, sender=res.sender,
                     user_text=res.user_text, kind='reply', tools=offered, retries=1,
+                    generation=res.generation,
                     messages=res.messages + [{'role': 'user', 'content':
                         'No action has been taken. Use a structured tool call for the '
                         'requested action now, or explain what prevents it. '
@@ -1169,6 +1182,8 @@ class NpcBot:
             results: dict[str, str] = {}
             saw_query = False
             for i, tc in enumerate(res.tool_calls):
+                if res.kind == 'afterthought' and tc.name not in QUERY_TOOLS:
+                    continue
                 if (res.kind in ('afterthought', 'chime')
                         and tc.name not in BACKGROUND_TOOLS):
                     results[tc.id] = 'Error: not available in background turns'
@@ -1255,7 +1270,8 @@ class NpcBot:
                     user_text=res.user_text,
                     messages=messages,
                     kind=res.kind, tools=res.tools,
-                    rounds=res.rounds + 1))
+                    rounds=res.rounds + 1, generation=res.generation),
+                    slow=res.kind in ('afterthought', 'chime'))
                 if needs_grounding:
                     if res.kind == 'reply' and res.rounds == 0:
                         self.histories[res.key] = trim_history(
@@ -1315,6 +1331,7 @@ class NpcBot:
                     elif (_TOOLS_AVAILABLE and res.kind not in ('walk_result', 'npc_range')
                           and (res.kind not in ('afterthought', 'chime')
                                or seg in BACKGROUND_TOOLS)
+                          and res.kind != 'afterthought'
                           and not self._dialog
                           and seg not in COMBAT_TOOLS | DIALOG_TOOLS):
                         if seg == 'walk' and res.kind == 'reply':
@@ -1356,6 +1373,8 @@ class NpcBot:
         self.histories[res.key] = trim_history(
             history, self.cfg['history_length'])
         if (res.kind == 'reply' and self.llm_slow is not None
+                and res.generation == self._generation and not expected
+                and not res.tool_calls and not res.rounds and not self._dialog
                 and not (self._walk_turn and self._walk_turn.request is res)):
             self._afterthoughts[res.key] = (
                 time.monotonic() + self.cfg['afterthought_delay'])
@@ -1424,6 +1443,7 @@ class NpcBot:
             # Fresh session: drop buffered input and conversation state.
             self.pending.clear()
             self.histories.clear()
+            self._generation += 1
             self._afterthoughts.clear()
             self._schedule_wander()
             log.info('Logged in as %s on %s (%d,%d)',

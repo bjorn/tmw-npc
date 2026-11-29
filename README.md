@@ -116,9 +116,9 @@ See `npc-config.example.json` for every option. Highlights:
   injected back into that player's prompts, so the character
   recognizes returning people. Set `memory_file` to `""` to disable.
 - `afterthought`, `afterthought_delay`, `afterthought_timeout`: after
-  this many idle seconds following a quick reply, a separate
-  thinking-enabled call decides whether a follow-up line is worth
-  saying; new input cancels it. Costs one extra LLM call per reply.
+  this many idle seconds following an ordinary chat reply, a read-only
+  reflection can add an observation. Explicit action requests do not
+  trigger one, and new input supersedes even an in-flight reflection.
 - `wander`, `wander_radius`, `wander_min_interval`,
   `wander_max_interval`: ambient movement around the login spot.
 - `ignore_senders`: names that never get a reply.

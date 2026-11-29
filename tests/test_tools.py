@@ -419,6 +419,7 @@ class HandleResultTest(unittest.TestCase):
         bot._ambient_seen = 0
         bot._chime_at = 0.0
         bot._afterthoughts = {}
+        bot._generation = 0
         bot._jobs = queue.Queue()
         bot._slow_jobs = queue.Queue()
         bot._results = queue.Queue()
@@ -932,6 +933,16 @@ class HandleResultTest(unittest.TestCase):
                 kind='afterthought', reply='NOTHING',
                 tool_calls=[ToolCall(id='c1', name='respawn', arguments={})]))
         run.assert_not_called()
+
+    def test_new_message_supersedes_inflight_reflection(self):
+        bot = self._bot()
+        bot._queue_text('p:Bob', 'public', 'Bob', 'hello')
+        bot._handle_result(self._text_result(kind='afterthought', reply='Old news'))
+        self.assertFalse(bot.client.calls)
+        bot._handle_result(self._text_result(kind='afterthought', reply='NOTHING',
+                           generation=bot._generation,
+                           tool_calls=[ToolCall(id='1', name='emote', arguments={'name': 'happy'})]))
+        self.assertFalse(bot.client.calls)
 
     def test_public_reply_budget_matches_prompt_and_wire_message(self):
         bot = self._bot()

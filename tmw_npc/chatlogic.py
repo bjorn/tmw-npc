@@ -46,11 +46,10 @@ AFTERTHOUGHT_INSTRUCTION = (
 
 # Variant for tool-using mode: speech is still normal reply content.
 AFTERTHOUGHT_INSTRUCTION_TOOLS = (
-    'You answered quickly. Take a moment to reflect on the '
-    'conversation so far: is there something worth adding, clarifying '
-    'or correcting? If yes, write only the additional line (you may add an '
-    'emote). If no, make no tool calls and reply with exactly the '
-    'word: NOTHING')
+    'This is a read-only reflection, not a new player request. Only add '
+    'a useful observation or correction supported by current state. '
+    'Do not promise actions or infer general capabilities from the tools '
+    'on this turn. Otherwise reply with exactly the word: NOTHING.')
 
 
 def split_chat_message(message: str) -> tuple[str, str]:
