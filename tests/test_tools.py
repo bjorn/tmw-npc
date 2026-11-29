@@ -541,15 +541,9 @@ class HandleResultTest(unittest.TestCase):
         self.assertIsNone(client._path_goal)
         self.assertTrue(client.npc_dialog_open)
         bot._dispatch_dialog()
-        job = bot._jobs.get_nowait()
-        self.assertIn('Walk over and talk to Sorfina', job.messages[-1]['content'])
-        self.assertIn('You should get dressed now.', job.messages[-1]['content'])
-        self._dialog_reply(bot, job, ToolCall(
-            id='next', name='npc_next', arguments={}))
+        self.assertTrue(bot._jobs.empty())
         bot.handle_event(*client._handle_packet(NpcClose(npc_id=npc_id)))
         bot._dispatch_dialog()
-        self._dialog_reply(bot, bot._jobs.get_nowait(), ToolCall(
-            id='close', name='npc_close', arguments={}))
         bot._dispatch_walk_result()
         self.assertEqual(packets, [build_npc_next(npc_id), build_npc_close(npc_id)])
         self.assertTrue(bot._jobs.empty())
@@ -642,8 +636,6 @@ class HandleResultTest(unittest.TestCase):
         bot.handle_event(*bot.client._handle_packet(NpcClose(npc_id=npc_id)))
         self.assertTrue(bot._jobs.empty())
         bot._dispatch_dialog()
-        self._dialog_reply(bot, bot._jobs.get_nowait(), ToolCall(
-            id='close', name='npc_close', arguments={}))
         job = bot._jobs.get_nowait()
         self.assertEqual(packets[-1], build_npc_close(npc_id))
         self.assertIn('You cannot reach that far.', job.messages[-1]['content'])
@@ -671,16 +663,10 @@ class HandleResultTest(unittest.TestCase):
         self.assertEqual(packets[-1], build_npc_menu_choice(npc_id, 1))
         bot.handle_event(*bot.client._handle_packet(NpcClose(npc_id=npc_id)))
         bot._dispatch_dialog()
-        close = bot._jobs.get_nowait()
-        self.assertIn('`npc_close` with arguments {}',
-                      close.messages[0]['content'])
-        self.assertIn('Earlier selections in this dialog: option 1: Cave',
-                      close.messages[-1]['content'])
+        self.assertTrue(bot._jobs.empty())
         bot._handle_result(self._text_result(
             key=choice.key, kind='dialog', tool_calls=[tool]))
-        self.assertEqual(len(packets), 2)
-        self._dialog_reply(bot, close, ToolCall(
-            id='close', name='npc_close', arguments={}))
+        self.assertEqual(len(packets), 3)
         self.assertEqual(packets[-1], build_npc_close(npc_id))
         self.assertIsNone(bot._dialog)
         self.assertFalse(bot.client.npc_dialog_open)

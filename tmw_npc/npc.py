@@ -589,6 +589,28 @@ class NpcBot:
         if not tools:
             self._abort_dialog(f'{dialog.action} is disabled')
             return
+        if dialog.action in ('npc_next', 'npc_close'):
+            closing = dialog.action == 'npc_close'
+            if not (client.npc_waiting_close if closing else client.npc_waiting_next):
+                self._abort_dialog('dialog state changed')
+                return
+            result = run_tool(client, dialog.action,
+                              {'npc_id': dialog.npc_id} if closing else {},
+                              channel='', sender='', cfg=self.cfg)
+            if result.startswith(('Error', 'BLOCKED')):
+                self._abort_dialog(result)
+                return
+            log.info('NPC dialog #%d: %s completed', dialog.npc_id, dialog.action)
+            if closing:
+                self._record_recent_event(f'You closed the dialog with {dialog.label}.')
+                self._dialog = None
+                if dialog.range_feedback:
+                    self._prompt_npc_range_failure(dialog, dialog.range_feedback)
+            else:
+                dialog.steps += 1
+                dialog.action = ''
+                dialog.deadline = time.monotonic() + DIALOG_PACKET_TIMEOUT
+            return
         lines = client.npc_dialog[-12:]
         choices = []
         if dialog.action == 'npc_choose':
@@ -605,8 +627,6 @@ class NpcBot:
                 f'The valid choice numbers are: {numbers}.')
         else:
             instruction = {
-                'npc_next': 'Call `npc_next` with arguments {} to continue.',
-                'npc_close': 'Call `npc_close` with arguments {} to close.',
                 'npc_input_int': (
                     'Call `npc_input_int` with arguments {"value": 42}, '
                     'replacing 42 with the appropriate signed 32-bit integer.'),
@@ -677,11 +697,6 @@ class NpcBot:
                          and len(text.encode('utf-8', errors='replace')) <= 255
                          and not (self.password and self.password in text))
                 error = 'Enter valid non-private text, at most 255 bytes'
-            elif action == 'npc_close':
-                npc_id = args.get('npc_id', 0)
-                valid = (type(npc_id) is int
-                         and npc_id in (0, dialog.npc_id))
-                args = {'npc_id': dialog.npc_id}
             if valid:
                 choice_text = (client.npc_choices[choice - 1]
                                if action == 'npc_choose' else '')
@@ -703,15 +718,9 @@ class NpcBot:
                         self._record_recent_event(f'You submitted input to {dialog.label}.')
                     if action != 'npc_choose':
                         log.info('NPC dialog #%d: %s completed', dialog.npc_id, action)
-                    if action == 'npc_close':
-                        self._record_recent_event(f'You closed the dialog with {dialog.label}.')
-                        self._dialog = None
-                        if dialog.range_feedback:
-                            self._prompt_npc_range_failure(dialog, dialog.range_feedback)
-                    else:
-                        dialog.steps += 1
-                        dialog.action = ''
-                        dialog.deadline = time.monotonic() + DIALOG_PACKET_TIMEOUT
+                    dialog.steps += 1
+                    dialog.action = ''
+                    dialog.deadline = time.monotonic() + DIALOG_PACKET_TIMEOUT
                     return
                 error = result
         if dialog.attempts >= DIALOG_MAX_ATTEMPTS:
