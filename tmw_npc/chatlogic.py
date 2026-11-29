@@ -19,6 +19,22 @@ DEFAULT_SYSTEM_PROMPT = (
 # feed but should never trigger a reply.
 BUILTIN_IGNORED_SENDERS = {'server', 'gm'}
 
+# Only match explicit directives, not questions about game mechanics.
+_ACTION_VERBS = {
+    'attack': ('attack', 'hunt'), 'kill': ('attack', 'hunt'),
+    'hunt': ('hunt', 'attack'), 'stop hunting': ('stop_attack',),
+    'walk': ('walk', 'go_to_exit'), 'talk to': ('npc', 'walk'),
+    'interact with': ('npc', 'walk'), 'equip': ('equip',),
+    'pick up': ('pickup',), 'sit': ('sit',), 'stand': ('stand',),
+}
+
+
+def requested_action(text: str, char_name: str) -> tuple:
+    text = re.sub(r'^' + re.escape(char_name) + r'\b[\s,:!]*', '',
+                  text.strip(), flags=re.I).casefold()
+    match = re.match(r'(?:please\s+)?(' + '|'.join(_ACTION_VERBS) + r')\b', text)
+    return _ACTION_VERBS[match[1]] if match else ()
+
 # Asked some idle seconds after a quick reply, on a thinking-enabled
 # call. The model either speaks one more line in character or answers
 # literally NOTHING.

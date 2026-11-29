@@ -38,6 +38,7 @@ from .chatlogic import (
     parse_pseudo_actions,
     reply_budget,
     reply_prefix,
+    requested_action,
     split_chat_message,
     trim_history,
 )
@@ -1141,6 +1142,22 @@ class NpcBot:
         if self._offline:
             return
 
+        expected = requested_action(res.user_text, self.char_name) if res.kind == 'reply' else ()
+        if expected and not res.error and not res.rounds:
+            offered = [t for t in res.tools or [] if t['function']['name'] in expected]
+            missing = not any(tc.name in expected for tc in res.tool_calls)
+            if missing and offered and not res.retries:
+                self._enqueue_job(LlmJob(
+                    key=res.key, channel=res.channel, sender=res.sender,
+                    user_text=res.user_text, kind='reply', tools=offered, retries=1,
+                    messages=res.messages + [{'role': 'user', 'content':
+                        'No action has been taken. Use a structured tool call for the '
+                        'requested action now, or explain what prevents it. '
+                        'Do not promise or claim it happened.'}]))
+                return
+            if missing:
+                res.tool_calls = []
+                res.reply = "I haven't taken that action."
         spoken: list[str] = []
         feedback: list[dict] = []
 
@@ -1217,7 +1234,7 @@ class NpcBot:
                 saw_query or (bool(failures)
                               and res.kind in ('reply', 'walk_result', 'npc_range')))
             if ((needs_grounding or
-                 (silent and res.kind == 'reply' and not self._dialog
+                 (silent and res.kind == 'reply' and not expected and not self._dialog
                   and not (self._walk_turn and self._walk_turn.request is res)))
                     and res.message
                     and res.kind not in ('walk_result', 'npc_range')

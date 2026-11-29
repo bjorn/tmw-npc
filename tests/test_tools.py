@@ -436,6 +436,19 @@ class HandleResultTest(unittest.TestCase):
         self.assertIn('Gold: 1100 gp; unspent stat points: 60',
                       bot._prompt_context('Alice'))
 
+    def test_direct_attack_promise_is_held_for_one_grounded_retry(self):
+        bot = self._bot()
+        res = self._text_result(reply="I'll attack now.", tools=bot.tools,
+                                user_text='Npc: please attack a maggot')
+        bot._handle_result(res)
+        self.assertFalse(bot.client.calls)
+        retry = bot._jobs.get_nowait()
+        self.assertEqual({t['function']['name'] for t in retry.tools}, {'hunt', 'attack'})
+        res.retries = retry.retries
+        bot._handle_result(res)
+        self.assertTrue(bot._jobs.empty())
+        self.assertEqual(bot.client.calls[-1], ('whisper', 'Alice', "I haven't taken that action."))
+
     def _text_result(self, reply='emote(speech) say Born in 1981.',
                      **kw):
         base = dict(
