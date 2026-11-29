@@ -247,7 +247,6 @@ class NpcBot:
         self._walk_sequence = 0
         self._dialog: DialogSession | None = None
         self._dialog_sequence = 0
-        self._combat_sequence = 0
         self._reset_combat_summary()
         self.home: tuple[int, int] | None = None
         self.next_wander_at = 0.0
@@ -340,7 +339,6 @@ class NpcBot:
                 client.respawn()
 
     def _reset_combat_summary(self) -> None:
-        self._combat_job = None
         self._combat_damage_dealt = self._combat_damage_taken = 0
         self._combat_kills = Counter()
         self._combat_likely_kills = Counter()
@@ -391,7 +389,7 @@ class NpcBot:
         now = time.monotonic()
         if not self._combat_urgent and now < self._combat_at:
             return
-        if self._llm_pending or self._combat_job is not None:
+        if self._llm_pending:
             return
         self._combat_at = now + COMBAT_SUMMARY_INTERVAL
         dealt, taken = self._combat_damage_dealt, self._combat_damage_taken
@@ -414,17 +412,6 @@ class NpcBot:
         self._combat_kills.clear()
         self._combat_likely_kills.clear()
         self._combat_urgent = False
-        self._combat_sequence += 1
-        self._combat_job = f'combat:{self._combat_sequence}'
-        self._enqueue_job(LlmJob(
-            key=self._combat_job, channel='', sender='', user_text='',
-            kind='combat',
-            messages=[
-                {'role': 'system', 'content':
-                 'This is a read-only combat update, not a chat message. '
-                 'Do not take any action. Reply NOTHING.'},
-                {'role': 'user', 'content': self._combat_summary},
-            ]))
 
     def _background_tools(self):
         return [tool for tool in self.tools or []
@@ -456,7 +443,6 @@ class NpcBot:
                           channel=res.channel, sender=res.sender, cfg=self.cfg)
         if not result.startswith(('Error', 'BLOCKED')):
             client._cancel_path()
-            self._combat_job = None
             self._dialog = DialogSession(
                 npc_id, res.user_text,
                 time.monotonic() + DIALOG_PACKET_TIMEOUT,
@@ -1145,10 +1131,6 @@ class NpcBot:
         if res.kind == 'dialog':
             self._handle_dialog_result(res)
             return
-        if res.kind == 'combat':
-            if res.key == self._combat_job:
-                self._combat_job = None
-            return
         if res.error:
             self._llm_errors += 1
             if (self._llm_errors >= self.cfg['llm_fail_threshold']
@@ -1217,8 +1199,6 @@ class NpcBot:
                 results[tc.id] = result
                 if result.startswith(('Error', 'BLOCKED')):
                     continue
-                if tc.name in COMBAT_TOOLS:
-                    self._combat_job = None  # Discard advice for the old fight.
                 if tc.name == 'say':
                     spoken.append(str(tc.arguments.get('message', '')))
                 elif tc.name in QUERY_TOOLS:

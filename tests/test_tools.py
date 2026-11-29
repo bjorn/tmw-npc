@@ -403,7 +403,6 @@ class HandleResultTest(unittest.TestCase):
         bot._dialog = None
         bot._dialog_sequence = 0
         bot.tools = build_tool_specs(None)
-        bot._combat_sequence = 0
         bot._reset_combat_summary()
         bot.llm_slow = None
         bot.histories = {}
@@ -953,15 +952,9 @@ class HandleResultTest(unittest.TestCase):
             self.assertTrue(bot._jobs.empty())
         with patch('tmw_npc.npc.time.monotonic', return_value=60):
             bot._dispatch_combat_summary()
-            job = bot._jobs.get_nowait()
-            self.assertEqual(job.kind, 'combat')
             self.assertIn('dealt 10 damage, took 0 damage',
-                          job.messages[-1]['content'])
+                          bot._recent_events[-1])
             self.assertIn('Bat x1', bot._prompt_context('Alice'))
-            self.assertIsNone(job.tools)
-            bot._handle_result(self._text_result(
-                key=job.key, kind='combat', tools=bot.tools, reply='NOTHING',
-                tool_calls=[ToolCall(id='c1', name='stop_attack', arguments={})]))
             self.assertEqual(bot.client.calls, [])
             self.assertEqual(bot.client._hunt_type, 'Bat')
             bot._dispatch_combat_summary()
@@ -981,23 +974,18 @@ class HandleResultTest(unittest.TestCase):
                 src_id=7, dst_id=100, damage=damage))
             bot._dispatch_combat_summary()
             self.assertTrue(bot._jobs.empty())
-        for expected in (True, False):
+        for remaining in (1, 0):
             bot._results.put(self._text_result(reply='Hello'))
             bot._drain_results()
             bot._dispatch_combat_summary()
-            self.assertEqual(bot._jobs.empty(), expected)
-        job = bot._jobs.get_nowait()
-        self.assertIn('took 8 damage', job.messages[-1]['content'])
+            self.assertTrue(bot._jobs.empty())
+            self.assertEqual(len(bot._recent_events), 0 if remaining else 1)
+        self.assertIn('took 8 damage', bot._recent_events[-1])
         bot.handle_event('action', SimpleNamespace(
             src_id=7, dst_id=100, damage=2))
         bot._dispatch_combat_summary()
         self.assertTrue(bot._jobs.empty())
-        bot._results.put(self._text_result(key=job.key, kind='combat',
-                                           reply='NOTHING'))
-        bot._drain_results()
-        bot._dispatch_combat_summary()
-        self.assertIn('took 2 damage',
-                      bot._jobs.get_nowait().messages[-1]['content'])
+        self.assertIn('took 2 damage', bot._recent_events[-1])
 
     def test_likely_finishing_blow_dispatches_before_minute(self):
         bot = self._bot()
@@ -1011,9 +999,8 @@ class HandleResultTest(unittest.TestCase):
         del bot.client.beings[7]
         bot.handle_event('being_remove', SimpleNamespace(block_id=7, reason=1))
         bot._dispatch_combat_summary()
-        job = bot._jobs.get_nowait()
         self.assertIn('Your likely finishing blows: Bat x1',
-                      job.messages[-1]['content'])
+                      bot._recent_events[-1])
 
     def test_summary_counts_monster_removed_in_same_packet_batch(self):
         bot = self._bot()
@@ -1023,9 +1010,8 @@ class HandleResultTest(unittest.TestCase):
         bot.handle_event('being_remove', SimpleNamespace(block_id=7, reason=1))
         bot._combat_at = 0
         bot._dispatch_combat_summary()
-        job = bot._jobs.get_nowait()
-        self.assertIn('Bat x1', job.messages[-1]['content'])
-        self.assertIsNone(job.tools)
+        self.assertIn('Bat x1', bot._recent_events[-1])
+        self.assertTrue(bot._jobs.empty())
 
     def test_chime_cannot_start_combat_even_with_call(self):
         bot = self._bot()

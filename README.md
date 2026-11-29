@@ -106,11 +106,11 @@ See `npc-config.example.json` for every option. Highlights:
   answers, along with received items, walk outcomes, and other game events.
 - `attack`, `hunt`, and `stop_attack` are available in direct replies by
   default. `attack` only accepts visible monsters. Once a minute, if
-  there was combat activity, the model gets a private summary of damage
+  there was combat activity, the timeline records a summary of damage
   dealt and taken, current HP, and observed monster deaths. Taking
   damage or landing a likely finishing blow brings the summary forward
   to when both LLM workers are idle. Combat summaries are read-only
-  and cannot interrupt an ongoing hunt.
+  and do not issue a separate LLM request.
 - `memory_file`, `memory_max_facts`: a JSON store the model writes to
   through a `remember` tool. Facts per player (and general notes) are
   injected back into that player's prompts, so the character
