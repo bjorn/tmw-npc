@@ -308,6 +308,9 @@ class NpcBot:
                 if delta:
                     self._record_recent_event(
                         f'Gold balance changed by {delta:+d} gp to {data.value} gp.')
+            elif etype == 'item_use_result' and data.ok and data.block_id == client.account_id:
+                self._record_recent_event(
+                    f'Used {item_name(data.name_id)}; {data.amount} left in that stack.')
         walk = self._walk_turn
         if walk and client is not None:
             if etype in ('map_change', 'map_server_change'):
@@ -1203,6 +1206,9 @@ class NpcBot:
                     log.warning('Bad arguments in tool call %s', tc.name)
                     results[tc.id] = 'Error: invalid arguments'
                     continue
+                if not any(t['function']['name'] == tc.name for t in res.tools or []):
+                    results[tc.id] = f'Error: {tc.name} was not offered on this turn'
+                    continue
                 if (tc.name in COMBAT_TOOLS | {'go_to_exit'}
                         and res.kind != 'reply'):
                     results[tc.id] = f'Error: {tc.name} requires a direct reply'
@@ -1216,7 +1222,7 @@ class NpcBot:
                         result = 'Error: dialog responses require an active NPC turn'
                 elif self._dialog and tc.name in {
                         'walk', 'go_to_exit', 'pickup', 'attack', 'hunt',
-                        'respawn'}:
+                        'respawn', 'use'}:
                     result = 'Error: finish the NPC dialog before taking that action'
                 elif tc.name in ('walk', 'go_to_exit') and res.kind in ('reply', 'npc_range'):
                     if res.kind == 'npc_range' and self._walk_turn is not None:
@@ -1335,7 +1341,9 @@ class NpcBot:
                                or seg in BACKGROUND_TOOLS)
                           and res.kind != 'afterthought'
                           and not self._dialog
-                          and seg not in COMBAT_TOOLS | DIALOG_TOOLS):
+                          and seg not in COMBAT_TOOLS | DIALOG_TOOLS | {'use'}
+                          and (seg in ('say', 'whisper') or any(
+                              t['function']['name'] == seg for t in res.tools or []))):
                         if seg == 'walk' and res.kind == 'reply':
                             result = self._execute_walk(seg, val, res, remember)
                         else:

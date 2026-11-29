@@ -3,6 +3,7 @@
 import json
 import os
 import queue
+import struct
 import sys
 import tempfile
 import unittest
@@ -350,6 +351,24 @@ class RunToolTest(unittest.TestCase):
                           channel='public', sender='A', cfg=CFG)
         self.assertTrue(result.startswith('Error'))
 
+    def test_use_validated_inventory_slot_only(self):
+        self.client.inventory = {
+            2: SimpleNamespace(name_id=999, amount=1, item_type=0),
+            3: SimpleNamespace(name_id=998, amount=1, item_type=5)}
+        self.client.map_conn.send_packet = self.client.calls.append
+        with patch('tmw_npc.tools.item_name', side_effect={999: 'Potion', 998: 'Shirt'}.get):
+            for args in ({'name': 'potion'}, {'index': 2}):
+                self.assertIn('Requested use of Potion', run_tool(
+                    self.client, 'use', args, channel='public', sender='A', cfg=CFG))
+            for args in ({'name': 'Missing'}, {'index': 3}, {'index': 7},
+                         {'index': True}, {'name': 'Potion', 'index': 3}):
+                self.assertTrue(run_tool(self.client, 'use', args, channel='public',
+                                         sender='A', cfg=CFG).startswith('Error'))
+            for tool in ('use', 'trade_request'):
+                self.assertIn('disabled', run_tool(self.client, tool, {'index': 2},
+                              channel='public', sender='A', cfg={**CFG, 'tool_allow': ['map']}))
+        self.assertEqual(self.client.calls, [struct.pack('<HHI', 0xa7, 2, 0)] * 2)
+
     def test_walk_bad_coordinates(self):
         result = run_tool(self.client, 'walk', {'x': 'abc', 'y': 1},
                           channel='public', sender='A', cfg=CFG)
@@ -472,6 +491,7 @@ class HandleResultTest(unittest.TestCase):
             key='w:Alice', channel='whisper', sender='Alice',
             user_text='when was I born?', reply=reply,
             message={'role': 'assistant', 'content': reply},
+            tools=build_tool_specs(None),
             messages=[{'role': 'user', 'content': 'Alice: born?'}],
         )
         base.update(kw)
@@ -767,6 +787,7 @@ class HandleResultTest(unittest.TestCase):
         res = LlmResult(
             key='w:Alice', channel='whisper', sender='Alice',
             user_text='hi', reply='', message=assistant_msg,
+            tools=bot.tools,
             messages=[{'role': 'user', 'content': 'Alice: hi'}],
             tool_calls=[
                 ToolCall(id='c1', name='state', arguments={}),
@@ -820,7 +841,7 @@ class HandleResultTest(unittest.TestCase):
     def test_all_failed_calls_log_raw_and_retry_via_feedback(self):
         bot = self._bot()
         res = self._text_result(
-            reply='',
+            reply='', tools=build_tool_specs(['say']),
             tool_calls=[ToolCall(id='c1', name='say', arguments={})])
         with self.assertLogs('tmw_npc', 'WARNING') as cm:
             bot._handle_result(res)
@@ -949,6 +970,25 @@ class HandleResultTest(unittest.TestCase):
                 kind='afterthought', reply='NOTHING',
                 tool_calls=[ToolCall(id='c1', name='respawn', arguments={})]))
         run.assert_not_called()
+
+    def test_item_use_requires_offered_structured_call_on_direct_turn(self):
+        bot = self._bot()
+        use = ToolCall(id='c', name='use', arguments={'index': 2})
+        with patch('tmw_npc.npc.run_tool') as run:
+            for kind, tools in (('reply', []), ('chime', bot.tools),
+                                ('afterthought', bot.tools)):
+                bot._handle_result(self._text_result(kind=kind, tools=tools,
+                                   reply='', tool_calls=[use]))
+            bot._handle_result(self._text_result(
+                retries=1, reply='<tool_call><function=use><parameter=index>2</parameter>'))
+        run.assert_not_called()
+
+    def test_confirmed_item_use_enters_timeline(self):
+        bot = self._bot()
+        packet = SimpleNamespace(ok=1, block_id=bot.client.account_id, name_id=999, amount=0)
+        with patch('tmw_npc.npc.item_name', return_value='Potion'):
+            bot.handle_event('item_use_result', packet)
+        self.assertEqual(list(bot._recent_events), ['Used Potion; 0 left in that stack.'])
 
     def test_new_message_supersedes_inflight_reflection(self):
         bot = self._bot()

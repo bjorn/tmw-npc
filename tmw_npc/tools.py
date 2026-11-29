@@ -33,14 +33,14 @@ EMOTES = {
 }
 
 # Commands safe for a social NPC. Excludes anything that can move items
-# or zeny directly (trade/drop/use/buy/sell), stats,
+# or zeny to another character (trade/drop/buy/sell), stats,
 # 'online' (its packet polling would eat chat events meant for the
 # main loop), and 'follow' (which could drag the NPC across maps).
 # Commands safe for a social NPC. 'say' is deliberately absent: the
 # model speaks through message content anyway, and advertising it
 # only produced empty say({}) calls roughly half the time.
 DEFAULT_TOOL_ALLOW = [
-    'emote', 'sit', 'stand', 'face', 'walk', 'pickup', 'equip',
+    'emote', 'sit', 'stand', 'face', 'walk', 'pickup', 'equip', 'use',
     'respawn', 'party_reply', 'state', 'inventory', 'map', 'remember',
     'attack', 'hunt', 'stop_attack',
     'reachable_exits', 'go_to_exit',
@@ -151,21 +151,23 @@ def build_tool_specs(allow: list[str] | None,
                     },
                 },
             }
-        elif name == 'equip':
+        elif name in ('equip', 'use'):
             spec = {
-                'name': 'equip',
-                'command': 'equip',
-                'description': 'Equip or unequip an inventory item, '
-                               'by index from the inventory list or '
-                               'by name.',
+                'name': name,
+                'command': name,
+                'description': (
+                    'Use one carried consumable or activatable item. '
+                    'Specify its exact inventory name or slot index, not both. '
+                    'Sending the request does not confirm the effect.'
+                    if name == 'use' else
+                    'Equip or unequip a carried item by name or slot index.'),
                 'parameters': {
                     'type': 'object',
                     'properties': {
                         'index': {'type': 'integer',
                                   'description': 'Inventory index'},
                         'name': {'type': 'string',
-                                 'description': 'Item name, e.g. '
-                                                '"Cotton Shirt"'},
+                                 'description': 'Exact inventory item name'},
                     },
                 },
             }
@@ -262,10 +264,11 @@ def run_tool(client, name: str, args: dict, *, channel: str,
     """
     args = dict(args)
 
-    if name in COMBAT_TOOLS | EXIT_TOOLS:
-        allowed = cfg.get('tool_allow') or DEFAULT_TOOL_ALLOW
-        if not cfg.get('use_tools', True) or name not in allowed:
-            return f'Error: {name} is disabled'
+    allowed = cfg.get('tool_allow') or DEFAULT_TOOL_ALLOW
+    # Speech salvage is an alternative to normal reply text, not a game action.
+    if name not in ('say', 'whisper') and (
+            not cfg.get('use_tools', True) or name not in allowed):
+        return f'Error: {name} is disabled'
     if name in COMBAT_TOOLS:
         if name == 'attack':
             target = args.get('target_id')
@@ -342,10 +345,17 @@ def run_tool(client, name: str, args: dict, *, channel: str,
                 return f'Error: no visible floor item with id {iid}'
         args = {'item_id': iid}
         cmd = 'pickup'
-    elif name == 'equip':
+    elif name in ('equip', 'use'):
+        if name == 'use':
+            if set(args) not in ({'index'}, {'name'}):
+                return 'Error: specify one inventory index or item name'
+            if 'index' in args and type(args['index']) is not int:
+                return 'Error: inventory index must be an integer'
+            if 'name' in args and (not isinstance(args['name'], str) or not args['name'].strip()):
+                return 'Error: item name must be a nonempty string'
         index = args.get('index')
         if index is None:
-            want = str(args.get('name', '')).lower()
+            want = str(args.get('name', '')).strip().lower()
             it = next((i for i in client.inventory.values()
                        if item_name(i.name_id).lower() == want), None)
             if it is None:
@@ -362,7 +372,11 @@ def run_tool(client, name: str, args: dict, *, channel: str,
             if index not in client.inventory:
                 return f'Error: no inventory item at index {index}'
         args = {'index': index}
-        cmd = 'equip'
+        if name == 'use':
+            item = client.inventory[index]
+            if item.amount <= 0 or item.item_type != 0:  # tmwAthena ItemType::USE
+                return f'Error: no usable item at inventory index {index}'
+        cmd = name
     elif name == 'whisper':
         # The sender is fixed by the conversation; models cannot
         # redirect whispers to someone else.
@@ -384,6 +398,8 @@ def run_tool(client, name: str, args: dict, *, channel: str,
         result = (execute_tool_command(client, cmd, args, notify=notify)
                   if notify is not None
                   else execute_tool_command(client, cmd, args))
+        if name == 'use':
+            return f'Requested use of {item_name(item.name_id)} at index {index}.'
         if was_attacking:
             # A stand request also cancels the server's continuous attack.
             client.stand()

@@ -89,6 +89,9 @@ See `npc-config.example.json` for every option. Highlights:
   with the original request, so the bot can open a requested NPC
   dialog after arriving.
   Needs tmw-mcp 0.1.4 or newer (for `tmw_mcp.commands`).
+- `use` activates one carried usable item by exact `name` or inventory `index`
+  during a direct reply. It is separate from `equip`; the game server
+  decides whether the item takes effect.
 - `reachable_exits` lists warp tiles reachable on the current map,
   with labels, destination maps, and arrival coordinates when the
   installed game client and map data provide them;

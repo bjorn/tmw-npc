@@ -24,7 +24,7 @@ _ACTION_VERBS = {
     'attack': ('attack', 'hunt'), 'kill': ('attack', 'hunt'),
     'hunt': ('hunt', 'attack'), 'stop hunting': ('stop_attack',),
     'walk': ('walk', 'go_to_exit'), 'talk to': ('npc', 'walk'),
-    'interact with': ('npc', 'walk'), 'equip': ('equip',),
+    'interact with': ('npc', 'walk'), 'equip': ('equip',), 'drink': ('use',),
     'pick up': ('pickup',), 'sit': ('sit',), 'stand': ('stand',),
 }
 
@@ -39,7 +39,7 @@ def requested_action(text: str, char_name: str) -> tuple:
 _COMMAND_TEXT = re.compile(
     r'(?:^|\s)/[a-z][\w-]*(?=\s|$)|'
     r'\b(?:npc(?:_\w+)?|walk|go_to_exit|reachable_exits|map|state|inventory|'
-    r'attack|hunt|stop_attack|equip|emote|trade(?:_\w+)?|remember|say|whisper|'
+    r'attack|hunt|stop_attack|equip|use|emote|trade(?:_\w+)?|remember|say|whisper|'
     r'pickup|sit|stand|face|respawn|party_reply)\s*(?:\(|\{|[a-z_]+\s*=)|'
     r'<(?:tool_call|function|parameter)[=>]', re.I)
 
