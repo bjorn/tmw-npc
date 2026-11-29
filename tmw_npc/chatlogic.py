@@ -33,6 +33,11 @@ _ACTION_VERBS = {
 def requested_action(text: str, char_name: str) -> tuple:
     text = re.sub(r'^' + re.escape(char_name) + r'\b[\s,:!]*', '',
                   text.strip(), flags=re.I).casefold()
+    shop = re.match(r'(?:please )?(?:talk to|interact with)\b.*?\b(?:and |[.] *)(sell|buy)\b', text)
+    if shop:
+        return (shop[1], 'browse_shop')
+    if re.match(r'(?:please )?(?:talk to|interact with)\b.*\bshop(?:keeper)?\b', text):
+        return ('browse_shop',)
     if re.match(r'(?:please\s+)?(?:raise|increase|boost)\s+(?:your\s+)?'
                 r'(?:str|strength|agi|agility|vit|vitality|int|intelligence|'
                 r'dex|dexterity|luk|luck|stats?)\b', text):
@@ -45,7 +50,7 @@ _COMMAND_TEXT = re.compile(
     r'(?:^|\s)/[a-z][\w-]*(?=\s|$)|'
     r'\b(?:npc(?:_\w+)?|walk|go_to_exit|reachable_exits|map|state|inventory|'
     r'attack|hunt|stop_attack|equip|use|stat|browse_shop|buy|sell|emote|trade(?:_\w+)?|remember|say|whisper|'
-    r'pickup|sit|stand|face|respawn|party_reply)\s*(?:\(|\{|[a-z_]+\s*=)|'
+    r'pickup|drop|sit|stand|face|respawn|party_reply)\s*(?:\(|\{|[a-z_]+\s*=)|'
     r'<(?:tool_call|function|parameter)[=>]', re.I)
 
 # Asked some idle seconds after a quick reply, on a thinking-enabled

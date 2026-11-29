@@ -7,12 +7,13 @@ from tmw_mcp.items import item_name
 
 SHOP_TOOLS = {'browse_shop', 'buy', 'sell'}
 SHOP_TIMEOUT = 10
+SHOP_RANGE = 15  # tmwAthena npc_checknear: configured area_size (14) plus one.
 DEFAULT_SPEND_LIMIT = 500
 
 
 def shop_spec(action):
     props = {'shop': {'type': 'string', 'description': 'Exact visible shopkeeper name'},
-             'item': {'type': 'string', 'description': 'Exact item display name'}}
+             'item': {'type': 'string', 'description': 'Item display name, compact name, or numeric item type ID (not slot)'}}
     required = ['shop']
     if action == 'browse_shop':
         props['list'] = {'type': 'string', 'enum': ['buy', 'sell']}
@@ -44,6 +45,8 @@ class Shop:
     slots: dict = field(default_factory=dict)
     quote: str = ''
     item_id: int = 0
+    confirm_sale: bool = False
+    quoted_slot: int = 0
 
     def current_count(self, client):
         return sum(i.amount for i in client.inventory.values() if i.name_id == self.item_id)
@@ -61,7 +64,7 @@ class Shop:
                         and self.slots.get(idx) == slot.name_id):
                     offers.append((item_name(slot.name_id), row['price'], idx, slot.name_id))
         if self.item:
-            offers = [o for o in offers if o[0].casefold() == self.item.casefold()]
+            offers = [o for o in offers if matches_item(self.item, o[0], o[3])]
         if not offers:
             return f'{self.label}: no matching items on the {self.side} list.'
         if self.action == 'browse_shop':
@@ -77,12 +80,21 @@ class Shop:
             return f'Not purchased: {self.quote} exceeds the spending limit or balance.'
         if self.side == 'sell' and client.inventory[key].amount < self.count:
             return f'Not sold: insufficient inventory for {self.quote}.'
+        if self.confirm_sale:
+            self.phase = 'confirm'
+            self.quoted_slot = key
+            return None
         self.phase = 'result'
         if self.side == 'buy':
             client.buy_items([(self.count, key)])
         else:
             client.sell_items([(key, self.count)])
         return None
+
+
+def matches_item(selector, name, item_id):
+    return (selector.strip() == str(item_id) or
+            ''.join(selector.casefold().split()) == ''.join(name.casefold().split()))
 
 
 def authorized_limit(action, text, char_name, item, count, shop, limit):

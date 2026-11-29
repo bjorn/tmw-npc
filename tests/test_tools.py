@@ -478,7 +478,7 @@ class HandleResultTest(unittest.TestCase):
         bot = self._bot()
         packets = []
         bot.client.map_conn.send_packet = packets.append
-        res = self._text_result(reply='', tools=bot.tools, tool_calls=[
+        res = self._text_result(reply='', user_text='increase your INT', tools=bot.tools, tool_calls=[
             ToolCall(id='stat', name='stat', arguments={'stat_name': 'int'})])
         bot._handle_result(res)
         bot._pending_stat.deadline = 0
@@ -497,6 +497,47 @@ class HandleResultTest(unittest.TestCase):
                                      sender='Alice', cfg=bot.cfg).startswith('Error:'))
         self.assertFalse(packets)
         self.assertNotIn('stat', [t['function']['name'] for t in bot._background_tools()])
+
+    def test_stat_target_advances_on_confirmations_and_stops_at_target(self):
+        bot = self._bot()
+        packets = []
+        bot.client.map_conn.send_packet = packets.append
+        self.assertTrue(bot._direct_order('Npc, raise vitality to 8', 'public', 'Alice'))
+        for value, count in [(5, 1), (6, 2), (6, 2), (7, 3), (8, 3)]:
+            bot.client.player.vit = value
+            bot._check_stat_result()
+            self.assertEqual(len(packets), count)
+        self.assertIsNone(bot._pending_stat)
+
+    def test_explicit_drop_uses_type_id_not_slot_and_waits_for_removal(self):
+        bot = self._bot()
+        c = bot.client = GameClient()
+        c.inventory[27] = SimpleNamespace(name_id=727, amount=2, equipped=0)
+        packets = []
+        c.map_conn = SimpleNamespace(send_packet=packets.append)
+        with patch('tmw_npc.npc.item_name', return_value='Iten'):
+            bot._direct_order('drop 1 27', 'whisper', 'Alice')
+            c.inventory[27].equipped = 1
+            bot._direct_order('drop 2 Itens', 'whisper', 'Alice')
+            c.inventory[27].equipped = 0
+            bot._direct_order('Npc drop all Iten items', 'whisper', 'Alice')
+            bot._direct_order('Npc drop all Iten items', 'whisper', 'Alice')
+            drops = [p for p in packets if p[:2] == b'\xa2\x00']
+            self.assertEqual(drops, [struct.pack('<HHH', 0xa2, 27, 2)])
+            self.assertFalse(bot._recent_events)
+            bot.handle_event(*c._handle_packet(InventoryRemove(index=27, amount=2)))
+            self.assertIn('confirmed removal of 2 x Iten', bot._recent_events[-1])
+            self.assertIsNone(bot._pending_drop)
+
+    def test_inventory_lookup_uses_live_whole_inventory(self):
+        bot = self._bot()
+        bot.client.inventory[31] = SimpleNamespace(name_id=819, amount=3, equipped=0)
+        with patch('tmw_npc.npc.item_name', return_value='Diamond Powder'):
+            for text in ('Npc whats the item id of DiamondPowder?', 'How many Diamond Powders do you have?'):
+                self.assertTrue(bot._direct_order(text, 'public', 'Alice'))
+                self.assertIn('item ID 819, 3 carried in slot(s) 31', bot.client.calls[-1][-1])
+        bot._handle_result(self._text_result(reply="I must've sold the Kid Book."))
+        self.assertIn('no confirmed sale', bot.client.calls[-1][-1])
 
     def test_gold_events_use_packet_order_not_final_batch_balance(self):
         bot = self._bot()
@@ -575,10 +616,10 @@ class HandleResultTest(unittest.TestCase):
 
     def test_shop_walk_clicks_only_after_arrival(self):
         with patch('tmw_npc.npc.run_tool', return_value='Walking next to Lena') as walk:
-            bot, packets = self._open_shop('browse_shop', 'browse Lena', distance=4)
+            bot, packets = self._open_shop('browse_shop', 'browse Lena', distance=18)
         self.assertFalse(packets)
         self.assertEqual(walk.call_args.args[1:], ('walk', {'npc_name': 'Lena'}))
-        bot.client.player.y = 3
+        bot.client.player.y = 4
         walk.call_args.kwargs['notify']('[Walk] Arrived at (0,3)')
         self.assertEqual(packets, [build_npc_click(110000001)])
 
@@ -592,6 +633,44 @@ class HandleResultTest(unittest.TestCase):
                     items=[SimpleNamespace(price=20, name_id=501)]))
             self.assertIn('Not purchased', bot._recent_events[-1])
             self.assertFalse(any(p[:2] == b'\xc8\x00' for p in packets))
+
+    def test_sale_from_across_counter_quotes_and_requires_same_speaker(self):
+        for selector in ('DiamondPowder', '501'):
+            bot, packets = self._open_shop('sell', 'Npc sell my powder at Lena, amount 2',
+                                           item=selector, count=2, distance=8)
+            npc_id = 110000001
+            self.assertEqual(packets, [build_npc_click(npc_id)])
+            bot.handle_event('shop_choice', SimpleNamespace(npc_id=npc_id))
+            with patch('tmw_npc.shops.item_name', return_value='Diamond Powder'):
+                bot.handle_event('shop_sell_list', SimpleNamespace(items=[{'index': 2, 'price': 10}]))
+            self.assertIn('20 gp', bot._shop.quote)
+            for channel, sender in [('public', 'Alice'), ('whisper', 'Bob')]:
+                bot._queue_text('k', channel, sender, 'confirm sale')
+            self.assertFalse(any(p[:2] == b'\xc9\x00' for p in packets))
+            bot._queue_text('k', 'whisper', 'Alice', 'confirm sale')
+            bot._queue_text('k', 'whisper', 'Alice', 'confirm sale')
+            self.assertEqual(len([p for p in packets if p[:2] == b'\xc9\x00']), 1)
+            self.assertFalse(bot._recent_events)
+            bot.handle_event('shop_sell_result', SimpleNamespace(fail=0))
+            self.assertIn('Sold 2 x Diamond Powder for 20 gp at Lena.', bot._sale_record())
+
+    def test_compound_sale_order_cannot_turn_into_an_unrelated_npc_click(self):
+        bot = self._bot()
+        c = bot.client = GameClient()
+        packets = []
+        c.map_conn = SimpleNamespace(send_packet=packets.append)
+        npc_id = 110000001
+        c.beings[npc_id] = SimpleNamespace(block_id=npc_id, name='Potions', species=100,
+                                           max_hp=0, x=7, y=2)
+        c.inventory[22] = SimpleNamespace(name_id=819, amount=3, equipped=0)
+        with patch('tmw_npc.npc.item_name', return_value='Diamond Powder'):
+            self.assertTrue(bot._direct_order(
+                'Inferious talk to the Potions npc and sell the 3 diamond powders you got'
+                .replace('Inferious', bot.char_name), 'public', 'Alice'))
+        self.assertEqual(packets, [build_npc_click(npc_id)])
+        self.assertEqual((bot._shop.action, bot._shop.item, bot._shop.count),
+                         ('sell', 'Diamond Powder', 3))
+        self.assertTrue(bot._shop.confirm_sale)
 
     def test_purchase_uses_fresh_price_and_waits_for_ack(self):
         for price, outcome in [(25, 'Bought'), (26, 'Not purchased'), (61, 'Not purchased')]:
@@ -654,7 +733,7 @@ class HandleResultTest(unittest.TestCase):
         for text in ('What does Lena sell?', 'buy a Potion if you think it is useful',
                      'buy 2 Potions', 'buy a Potion from Bob', 'do not buy a Potion'):
             bot, packets = self._open_shop('buy', text, item='Potion', count=1)
-            self.assertFalse(packets)
+            self.assertTrue(all(p[:2] == b'\x96\x00' for p in packets))
             self.assertIsNone(bot._shop)
 
     def _planning_bot(self):

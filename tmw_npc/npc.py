@@ -26,6 +26,7 @@ from tmw_mcp.credentials import load_credentials, password_for_safety_check
 from tmw_mcp.game import GameClient, SP_ZENY
 from tmw_mcp.items import item_name
 from tmw_mcp.monsters import being_display_name, monster_name
+from tmw_mcp.packets import build_drop_item
 
 from .agent import GAME_ACTIONS, IDLE_GOAL, MAX_STEPS, TOOLS as AGENT_TOOLS, TaskLoop
 from .chatlogic import (
@@ -48,7 +49,7 @@ from .config import load_config, llm_token, resolve_system_prompt
 from .llm import ChatClient, Completion, LlmError
 from .memory import Memory
 from .ratelimit import RateLimiter
-from .shops import DEFAULT_SPEND_LIMIT, SHOP_TIMEOUT, SHOP_TOOLS, Shop, authorized_limit
+from .shops import DEFAULT_SPEND_LIMIT, SHOP_RANGE, SHOP_TIMEOUT, SHOP_TOOLS, Shop, authorized_limit, matches_item
 
 try:
     from tmw_mcp.items import item_weight, load_text, pickup_weight_text, stack_weight_text
@@ -175,6 +176,17 @@ class PendingStat:
     channel: str
     sender: str
     deadline: float
+    target: int = 0
+
+
+@dataclass
+class PendingDrop:
+    channel: str
+    sender: str
+    index: int
+    item: str
+    count: int
+    deadline: float
 
 
 @dataclass
@@ -193,6 +205,7 @@ class NpcBot:
     """Ties the GameClient event stream to the LLM worker."""
 
     agent = None
+    _pending_drop = None
 
     def __init__(self, cfg: dict):
         self.cfg = cfg
@@ -205,7 +218,10 @@ class NpcBot:
             'using the whole budget. Answer the current speaker in your own '
             'voice. Treat ambient chat and remembered notes as unverified; '
             'prefer current game state and tool results. Never invent where '
-            'an exit leads. Questions about exits do not ask you to enter one.')
+            'an exit leads. Questions about exits do not ask you to enter one. '
+            'Only report a sale if a server-confirmed sale is recorded. Never explain '
+            'missing items by guessing. Use inventory before answering ownership questions; '
+            'the short carried-items preview may omit stacks.')
         self.memory = None
         if cfg.get('memory_file'):
             self.memory = Memory(cfg['memory_file'],
@@ -312,6 +328,25 @@ class NpcBot:
         # New input supersedes any reflection still pending.
         self._generation += 1
         self._afterthoughts.clear()
+        directive = self._directive(text)
+        if self._pending_stat and directive in ('cancel stats', 'stop stats') and (
+                sender, channel) == (self._pending_stat.sender, self._pending_stat.channel):
+            self._pending_stat.target = 0
+            self._shop_reply(channel, sender, 'No further increases will be sent. One was already requested.')
+            return
+        shop = self._shop
+        if (directive == 'confirm sale' and shop and shop.phase == 'confirm'
+                and (sender, channel) == (shop.sender, shop.channel)):
+            stack = self.client.inventory.get(shop.quoted_slot)
+            if (time.monotonic() >= shop.deadline or not self._near_shop()
+                    or self.client.npc_id != shop.npc_id or not stack or stack.equipped
+                    or stack.name_id != shop.item_id or stack.amount < shop.count):
+                self._finish_shop('Quote expired or inventory changed; no sale sent.')
+            else:
+                shop.phase = 'result'
+                shop.deadline = time.monotonic() + SHOP_TIMEOUT
+                self.client.sell_items([(shop.quoted_slot, shop.count)])
+            return
         if self.agent:
             self._pause_agent('New player input; recheck live state before resuming.')
             goal = self.agent.goal
@@ -321,7 +356,7 @@ class NpcBot:
                 del goal.updates[:-4]
                 self.agent.messages.append({'role': 'user', 'content': 'Player update: ' + update})
                 self.agent.save()
-        if (self._shop and self._shop.sender == sender and self._shop.phase != 'result'
+        if (self._shop and (self._shop.sender, self._shop.channel) == (sender, channel) and self._shop.phase != 'result'
                 and text.strip().casefold().removeprefix(self.char_name.casefold()).strip(' ,:!.')
                 in ('stop', 'cancel', 'cancel order', 'cancel shop')):
             self._finish_shop('Shop request canceled; no transaction sent.',
@@ -357,6 +392,10 @@ class NpcBot:
             if self._shop and self._shop_event(etype, data):
                 return
             self._record_dialog_event(etype, data)
+            drop = self._pending_drop
+            if (drop and etype == 'inventory_remove' and
+                    (data.index, data.amount) == (drop.index, drop.count)):
+                self._finish_drop(f'Inventory confirmed removal of {drop.count} x {drop.item} after my drop request.')
             if etype in ('map_change', 'map_server_change'):
                 p = client.player
                 self.home = (p.x, p.y)
@@ -656,7 +695,14 @@ class NpcBot:
             dialog.deadline = time.monotonic()
 
     def _shop_reply(self, channel, sender, text):
+        if self.password:
+            text = text.replace(self.password, '[redacted]')
         self._send_reply(channel, sender, self._fit_chat_reply(text, channel, sender))
+
+    def _directive(self, text):
+        text = re.sub(r'^##[0-9A-Za-z]', '', text.strip())
+        text = re.sub(r'^' + re.escape(self.char_name) + r'\b[\s,:!]*', '', text, flags=re.I)
+        return text.casefold().removeprefix('please ').rstrip('.!').strip()
 
     def _finish_shop(self, text, *, reconnect=False):
         shop, self._shop = self._shop, None
@@ -671,6 +717,11 @@ class NpcBot:
             # Price lists and transaction replies do not identify the request.
             self._relogin = True
             self.client.quit_cleanly()
+
+    def _sale_record(self):
+        sale = next((event for event in reversed(self._recent_events)
+                     if event.startswith('Sold ')), None)
+        return f'Last confirmed sale: {sale}' if sale else 'I have no confirmed sale in my recent records.'
 
     def _start_shop(self, action, args, res):
         client = self.client
@@ -691,13 +742,20 @@ class NpcBot:
         shop = Shop(action, side, npc.name, npc.block_id, res.channel, res.sender,
                     item.strip(), count)
         if action != 'browse_shop':
+            if self.password and self.password in shop.item:
+                return 'Error: invalid item'
             limit = authorized_limit(action, res.user_text, self.char_name, shop.item,
                                      count, npc.name, self.cfg.get(
                                          'shop_max_purchase_gp', DEFAULT_SPEND_LIMIT))
-            if limit is None:
+            if action == 'sell' and limit is None and re.match(
+                    r'(?:try to )?(?:sell\b|(?:talk to|interact with)\b.*\bsell\b)',
+                    self._directive(res.user_text)) and type(count) is int and 1 <= count <= 65535 and shop.item:
+                shop.confirm_sale = True
+            elif limit is None:
                 return ('Error: no matching explicit order; browse prices or ask the '
                         'player to specify buy/sell, count and exact item name')
-            shop.limit = limit
+            if limit is not None:
+                shop.limit = limit
         self._shop = shop
         self._afterthoughts.pop(res.key, None)
         shop.deadline = time.monotonic() + 60
@@ -730,7 +788,7 @@ class NpcBot:
         client = self.client
         npc = client.beings.get(self._shop.npc_id)
         return (npc is not None and
-                max(abs(npc.x - client.player.x), abs(npc.y - client.player.y)) <= 1)
+                max(abs(npc.x - client.player.x), abs(npc.y - client.player.y)) <= SHOP_RANGE)
 
     def _shop_event(self, event, packet):
         shop, client = self._shop, self.client
@@ -757,6 +815,10 @@ class NpcBot:
             text = shop.price_list(client, packet.items)
             if text:
                 self._finish_shop(text)
+            elif shop.phase == 'confirm':
+                shop.deadline = time.monotonic() + 60
+                self._shop_reply(shop.channel, shop.sender,
+                                 f'Sell {shop.quote}? Reply "confirm sale" within 60s. No sale sent yet.')
             return True
         if event == f'shop_{shop.side}_result' and shop.phase == 'result':
             verb = 'Bought' if shop.side == 'buy' else 'Sold'
@@ -1409,6 +1471,8 @@ class NpcBot:
             self.rate.consume(key)
             history = self.histories.get(key, [])
             user_text = '\n'.join(p.texts)
+            if self._direct_order(user_text, p.channel, p.sender):
+                continue
             if self.agent and self._agent_command(user_text, p.sender, p.channel):
                 continue
             messages = build_messages(
@@ -1514,6 +1578,14 @@ class NpcBot:
         if value > pending.before:
             text = (f'{label} increased from {pending.before} to {value}. '
                     f'{self.client.player.status_point} status points left.')
+            if value < pending.target:
+                result = run_tool(self.client, 'stat', {'stat_name': pending.name},
+                                  channel=pending.channel, sender=pending.sender, cfg=self.cfg)
+                if not result.startswith(('Error', 'BLOCKED')):
+                    self._record_recent_event(text)
+                    pending.before, pending.deadline = value, time.monotonic() + 5
+                    return
+                text += ' ' + result
         elif time.monotonic() >= pending.deadline:
             text = f'I could not confirm an increase in {label}.'
         else:
@@ -1523,6 +1595,116 @@ class NpcBot:
         log.info('Stat result: %s', text)
         self._send_reply(pending.channel, pending.sender,
                          self._fit_chat_reply(text, pending.channel, pending.sender))
+
+    def _finish_drop(self, text):
+        drop, self._pending_drop = self._pending_drop, None
+        self._record_recent_event(text)
+        log.info('Drop: %s', text)
+        self._shop_reply(drop.channel, drop.sender, text)
+
+    def _direct_order(self, text, channel, sender):
+        directive = self._directive(text)
+        allowed = {t['function']['name'] for t in self.tools or []}
+        if not self.client or not allowed:
+            return False
+        if 'sell' in allowed:
+            sale = re.fullmatch(r'sell (?:the )?([0-9]{1,5}) (.+?) (?:to|at) (.+)', directive)
+            compound = re.fullmatch(r'(?:talk to|interact with) (?:the )?(.+?)(?: npc| shop)?'
+                                    r'(?: and|[.]) sell (?:the )?([0-9]{1,5}) (.+?)(?: you (?:got|have))?',
+                                    directive)
+            if sale or compound:
+                count, selector, shop = sale.groups() if sale else (compound[2], compound[3], compound[1])
+                names = {item_name(i.name_id) for i in self.client.inventory.values()
+                         if any(matches_item(s, item_name(i.name_id), i.name_id)
+                                for s in (selector, selector.removesuffix('s')))}
+                if len(names) != 1:
+                    self._shop_reply(channel, sender, 'No sale sent: no unique matching item in my current inventory.')
+                    return True
+                res = LlmResult('', channel, sender, text, '')
+                result = self._start_shop('sell', {'shop': shop, 'item': names.pop(),
+                                                   'count': int(count)}, res)
+                log.info('Shop: %s', result)
+                if result.startswith(('Error', 'BLOCKED')):
+                    self._shop_reply(channel, sender, f'No sale sent. {result.removeprefix("Error: ")}')
+                return True
+        if 'inventory' in allowed and re.fullmatch(
+                r'(?:please )?list (?:all |the |your )*(?:items? in your inventory by (?:their )?)?'
+                r'item ids\b(?: (?:and (?:the )?quantit(?:y|ies)|separated by (?:a )?space|in your inventory))*[.!]?',
+                directive):
+            counts = Counter()
+            for stack in self.client.inventory.values():
+                counts[stack.name_id] += stack.amount
+            entries = [f'{k}:{v}' if 'quantit' in directive else str(k) for k, v in sorted(counts.items())]
+            self._shop_reply(channel, sender, 'Item IDs: ' + (' '.join(entries) or '(empty)'))
+            return True
+        if 'sell' in allowed and re.fullmatch(
+                r'(?:what(?: items)? (?:did you sell|have you sold)|did you sell .+?)(?: at the shop)?\??',
+                directive):
+            self._shop_reply(channel, sender, self._sale_record())
+            return True
+        lookup = re.fullmatch(r"what(?:'s| is|s)? (?:the )?item id (?:of|for)\s+(.+?)\??", directive)
+        quantity = re.fullmatch(r'how many (.+?) do you (?:have|carry)\??', directive)
+        lookup = lookup or quantity
+        if lookup and 'inventory' in allowed and not (
+                quantity and quantity[1] in ('gp', 'gold', 'zeny', 'stat points', 'status points')):
+            name = lookup[1].strip().rstrip('?')
+            matches = [(idx, i) for idx, i in self.client.inventory.items()
+                       if any(matches_item(s, item_name(i.name_id), i.name_id)
+                              for s in (name, name.removesuffix('s')))]
+            if not matches:
+                reply = f'No matching item in my current inventory: {name}.'
+            else:
+                _, i = matches[0]
+                reply = (f'{item_name(i.name_id)}: item ID {i.name_id}, '
+                         f'{sum(stack.amount for _, stack in matches)} carried'
+                         f' in slot(s) {", ".join(str(slot) for slot, _ in matches)}.')
+            self._shop_reply(channel, sender, reply)
+            return True
+        target = re.fullmatch(r'(?:raise|increase|boost|set)\s+(?:your\s+)?'
+                              r'(str|agi|vit|int|dex|luk|strength|agility|vitality|intelligence|dexterity|luck)'
+                              r'\s+to\s+([0-9]{1,3})', directive)
+        c = self.client
+        if target and 'stat' in allowed:
+            name = {'luck': 'luk'}.get(target[1], target[1][:3])
+            value, end = getattr(c.player, STAT_FIELDS[name]), int(target[2])
+            if self._pending_stat or self._shop or self._dialog:
+                reply = 'Finish the current action first.'
+            elif not 1 <= end <= 99 or end <= value:
+                reply = f'{name.upper()} is {value}. Specify a higher target, at most 99.'
+            else:
+                reply = run_tool(c, 'stat', {'stat_name': name}, channel=channel, sender=sender, cfg=self.cfg)
+                if not reply.startswith(('Error', 'BLOCKED')):
+                    self._pending_stat = PendingStat(name, value, channel, sender, time.monotonic() + 5, end)
+                    reply = f'Working toward {name.upper()} {end}, one confirmed increase at a time.'
+        elif directive.startswith('drop ') and 'drop' in allowed:
+            order = re.fullmatch(r'drop (all|[0-9]{1,5}|a|an|one|two|three) (.+?)(?: items)?', directive)
+            matches = [(idx, i) for idx, i in c.inventory.items() if order and
+                       any(matches_item(s, item_name(i.name_id), i.name_id)
+                           for s in (order[2], order[2].removesuffix('s')))]
+            if self._pending_drop or self._shop or self._dialog or c.npc_dialog_open:
+                reply = 'Finish the current interaction before dropping anything.'
+            elif len(matches) != 1:
+                reply = 'No drop sent. Specify one exact item name or item ID and a quantity, e.g. "drop 2 Itens".'
+            else:
+                idx, item = matches[0]
+                qty = order[1]
+                count = int(qty) if qty.isdigit() else {
+                    'all': item.amount, 'a': 1, 'an': 1, 'one': 1, 'two': 2, 'three': 3}[qty]
+                if item.equipped or not 1 <= count <= min(item.amount, 65535):
+                    reply = 'No drop sent: item is equipped or quantity unavailable.'
+                else:
+                    self._pending_drop = PendingDrop(channel, sender, idx, item_name(item.name_id),
+                                                     count, time.monotonic() + 5)
+                    try:
+                        c.map_conn.send_packet(build_drop_item(idx, count))
+                    except OSError:
+                        self._finish_drop('Could not verify the drop request. Not retrying.')
+                        return True
+                    reply = f'Drop requested for {count} x {item_name(item.name_id)}; awaiting inventory update.'
+        else:
+            return False
+        self._shop_reply(channel, sender, reply)
+        return True
 
     def _is_ambient_echo(self, reply: str) -> bool:
         normalized = reply.casefold()
@@ -1598,12 +1780,14 @@ class NpcBot:
                 # Show heavy stacks even when they occupy late inventory slots.
                 stacks = sorted(client.inventory.items(), key=lambda pair:
                                 -(item_weight(pair[1].name_id) or 0) * pair[1].amount)
-                nearby.append('You carry: ' +
+                nearby.append(f'Inventory preview ({min(12, len(stacks))} of {len(stacks)} slots; '
+                              'use inventory for the full list): ' +
                               ', '.join(
                                   f'[{idx}] {item_name(i.name_id)} '
                                   f'x{i.amount}'
                                   + (' (worn)' if i.equipped else '')
                                   + f' ({stack_weight_text(i.name_id, i.amount)})'
+                                  + f' [item ID {i.name_id}]'
                                   for idx, i in stacks[:12]))
             ambient = [line for line in self._ambient or ()
                        if line.partition(': ')[0].casefold() != sender.casefold()]
@@ -1775,6 +1959,12 @@ class NpcBot:
             if missing:
                 res.tool_calls = []
                 res.reply = "I haven't taken that action."
+        shop_calls = [tc for tc in res.tool_calls if tc.name in SHOP_TOOLS]
+        if shop_calls and (res.kind != 'reply' or res.generation != self._generation):
+            return
+        if shop_calls and len(res.tool_calls) != 1:
+            self._shop_reply(res.channel, res.sender, 'No transaction sent. Shop requests must run on their own.')
+            return
         spoken: list[str] = []
         feedback: list[dict] = []
 
@@ -1808,19 +1998,18 @@ class NpcBot:
                 if not any(t['function']['name'] == tc.name for t in res.tools or []):
                     results[tc.id] = f'Error: {tc.name} was not offered on this turn'
                     continue
-                if (tc.name in COMBAT_TOOLS | {'go_to_exit', 'stat'}
+                if (tc.name in COMBAT_TOOLS | {'go_to_exit', 'stat', 'drop'}
                         and res.kind != 'reply'):
                     results[tc.id] = f'Error: {tc.name} requires a direct reply'
                     continue
                 if tc.name in SHOP_TOOLS:
-                    if (res.kind != 'reply' or len(res.tool_calls) != 1 or
-                            res.generation != self._generation):
-                        result = 'Error: use one shop tool alone on a current direct request'
-                    else:
-                        result = self._start_shop(tc.name, tc.arguments, res)
-                        if not result.startswith(('Error', 'BLOCKED')):
-                            log.info('Shop: %s', result)
-                            return
+                    result = self._start_shop(tc.name, tc.arguments, res)
+                    if not result.startswith(('Error', 'BLOCKED')):
+                        log.info('Shop: %s', result)
+                        return
+                    log.info('Shop %s: %s', tc.name, result)
+                    self._shop_reply(res.channel, res.sender, f'No transaction sent. {result.removeprefix("Error: ")}')
+                    return
                 elif self._shop and tc.name not in QUERY_TOOLS:
                     result = 'Error: finish the shop interaction first'
                 elif tc.name in DIALOG_TOOLS:
@@ -1834,7 +2023,8 @@ class NpcBot:
                         'walk', 'go_to_exit', 'pickup', 'attack', 'hunt',
                         'respawn', 'use', 'stat'}:
                     result = 'Error: finish the NPC dialog before taking that action'
-                elif tc.name == 'stat' and (self._pending_stat or len(res.tool_calls) != 1):
+                elif tc.name == 'stat' and (self._pending_stat or len(res.tool_calls) != 1
+                                            or res.generation != self._generation or expected != ('stat',)):
                     result = 'Error: request one stat increase at a time, by itself'
                 elif tc.name in ('walk', 'go_to_exit') and res.kind in ('reply', 'npc_range'):
                     if res.kind == 'npc_range' and self._walk_turn is not None:
@@ -1939,6 +2129,9 @@ class NpcBot:
                                             drop_ambient=True)
                             return
                     else:
+                        if re.search(r"\b(?:i|we)\s+(?:(?:must(?:'ve| have)|already|just|also|probably|"
+                                     r"might have|have)\s+)*sold\b|\band sold\b", reply, re.I):
+                            reply = self._sale_record()
                         reply = self._fit_chat_reply(reply, res.channel, res.sender)
                         if reply and self._send_reply(res.channel, res.sender, reply):
                             spoken.append(reply)
@@ -2062,6 +2255,7 @@ class NpcBot:
             self._dialog = None
             self._walk_turn = None
             self._pending_stat = None
+            self._pending_drop = None
             self._shop = None
             if self.agent:
                 self.agent.reset()
@@ -2150,6 +2344,8 @@ class NpcBot:
                     log.error('Event handler error: %s', e, exc_info=True)
 
             self._check_stat_result()
+            if self._pending_drop and time.monotonic() >= self._pending_drop.deadline:
+                self._finish_drop('Drop outcome unconfirmed. I will not resend the request.')
             self._check_shop_timeout()
             if self._relogin:
                 return

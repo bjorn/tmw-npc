@@ -33,15 +33,14 @@ EMOTES = {
     'curious': 128,
 }
 
-# Commands safe for a social NPC. Excludes anything that can move items
-# or zeny to another player (trade/drop),
+# Commands safe for a social NPC. Excludes direct trades,
 # 'online' (its packet polling would eat chat events meant for the
 # main loop), and 'follow' (which could drag the NPC across maps).
 # Commands safe for a social NPC. 'say' is deliberately absent: the
 # model speaks through message content anyway, and advertising it
 # only produced empty say({}) calls roughly half the time.
 DEFAULT_TOOL_ALLOW = [
-    'emote', 'sit', 'stand', 'face', 'walk', 'pickup', 'equip', 'use',
+    'emote', 'sit', 'stand', 'face', 'walk', 'pickup', 'drop', 'equip', 'use',
     'respawn', 'party_reply', 'state', 'stat', 'inventory', 'map', 'remember',
     'attack', 'hunt', 'stop_attack', 'browse_shop', 'buy', 'sell',
     'reachable_exits', 'go_to_exit',
@@ -138,6 +137,10 @@ def build_tool_specs(allow: list[str] | None,
                                          'description': 'Exact player or NPC name'},
                             },
                         })
+        elif name == 'drop':
+            spec = dict(name='drop', description='Drop a named unequipped item only on an explicit '
+                        'player order. Ask for "drop 2 Itens" or "drop all Itens".',
+                        parameters={'type': 'object', 'properties': {}, 'required': []})
         elif name == 'pickup':
             spec = {
                 'name': 'pickup',
@@ -278,6 +281,8 @@ def run_tool(client, name: str, args: dict, *, channel: str,
     ``remember`` is a callable(fact, about) -> str for the memory store.
     """
     args = dict(args)
+    if name == 'drop':
+        return 'Error: dropping requires an explicit managed player order'
     if name in SHOP_TOOLS | {'shop_buy', 'shop_sell'}:
         return 'Error: a direct managed shop interaction is required'
 

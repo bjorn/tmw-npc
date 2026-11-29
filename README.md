@@ -138,9 +138,16 @@ See `npc-config.example.json` for every option. Highlights:
 - `use` activates one carried usable item by exact `name` or inventory `index`
   during a direct reply. It is separate from `equip`; the game server
   decides whether the item takes effect.
-- `stat` raises a base attribute by one level in a direct reply. For
-  example, "Inferious, raise your LUK to 6" requests one increase.
-  Success is reported only after the server updates the attribute.
+- "Inferious, raise your VIT to 15" raises one level at a time, waiting
+  for a server update and checking available points before sending the next.
+  `cancel stats` stops future increases, not a packet already sent.
+- "Inferious, drop 2 Itens" or "drop all Itens" drops from a single
+  unequipped stack on an explicit player order. Item type IDs work too.
+  This puts items on the ground for anyone to take, not into a player's
+  inventory. A missing inventory acknowledgement is never retried.
+- Inventory distinguishes slot numbers from item type IDs. Questions such
+  as "what is the item ID of Boots?" and "how many Diamond Powders do you
+  have?" use the current full inventory, not the short prompt preview.
 - `reachable_exits` lists warp tiles reachable on the current map,
   with labels, destination maps, and arrival coordinates when the
   installed game client and map data provide them;
@@ -162,6 +169,11 @@ See `npc-config.example.json` for every option. Highlights:
   The bot approaches the NPC and checks its current offer. Purchases cannot
   exceed `shop_max_purchase_gp` (default 500 per order) or the player's
   stated ceiling. Sales require a single matching, unequipped stack.
+  Shops can be used across a counter within the server interaction range.
+  Display names, compact names such as `DiamondPowder`, and numeric item
+  IDs can select an offer. For a less formally worded sale, the bot can
+  quote the item, count, total and shop without selling. The requesting
+  player can reply `confirm sale` in the same channel within 60 seconds.
   A missing acknowledgement is reported as uncertain and is never retried.
 - `attack`, `hunt`, and `stop_attack` are available in direct replies by
   default. `attack` only accepts visible monsters. Once a minute, if
