@@ -56,13 +56,20 @@ DIALOG_TOOLS = {'npc', 'npc_next', 'npc_close', 'npc_choose',
                 'npc_input_str', 'npc_input_int'}
 FIRST_NPC_BLOCK_ID = 110000000  # tmwAthena START_NPC_NUM
 
+try:
+    from tmw_mcp.monsters import is_warp_being
+except ImportError:  # Older clients do not expose the server's warp markers.
+    def is_warp_being(b):
+        return b.species == 45 or (b.block_id >= FIRST_NPC_BLOCK_ID and
+                                   b.name in (f'w\x06{b.block_id}', f'w{b.block_id}'))
+
 
 def is_monster(being) -> bool:
     return being.species >= 1002 and being.max_hp > 0
 
 
 def is_npc(being) -> bool:
-    return being.block_id >= FIRST_NPC_BLOCK_ID and not is_monster(being)
+    return being.block_id >= FIRST_NPC_BLOCK_ID and not is_warp_being(being) and not is_monster(being)
 
 # Commands whose results carry information the model may want to react
 # to; their outputs are fed back for one follow-up turn.
@@ -237,7 +244,7 @@ def _walk_to_named_being(client, name, notify=None, *, npc_only=False) -> str:
     if not isinstance(name, str) or not name.strip():
         return 'Error: walk name must be a nonempty string'
     matches = [b for b in client.beings.values()
-               if b.block_id != client.account_id
+               if b.block_id != client.account_id and not is_warp_being(b)
                and (is_npc(b) or (not npc_only and b.block_id < FIRST_NPC_BLOCK_ID))
                and b.name.casefold() == name.strip().casefold()]
     if len(matches) != 1:

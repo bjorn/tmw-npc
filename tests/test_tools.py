@@ -835,6 +835,27 @@ class HandleResultTest(unittest.TestCase):
             c.player.map_name = 'elsewhere'
             self.assertNotIn('Vincent', bot._place_context())
 
+    def test_cave_warp_is_neither_an_idle_goal_nor_a_dialog_target(self):
+        bot, c, packets, npc_id = self._planning_bot()
+        warp_id = 110001675
+        npc = c.beings.pop(npc_id)
+        for species, name in ((45, ''), (0, f'w\x06{warp_id}'), (0, f'w{warp_id}')):
+            warp = SimpleNamespace(block_id=warp_id, species=species, name=name,
+                                   x=1, y=0, max_hp=0)
+            c.beings[warp_id] = warp
+            bot.agent.due = 0
+            bot._tick_agent()
+            self.assertIsNone(bot.agent.goal)
+            self.assertTrue(bot._slow_jobs.empty())
+            self.assertIn('warp', bot._start_dialog({'npc_id': warp_id}, self._text_result()))
+            if name:
+                self.assertNotIn(name, bot._prompt_context('Alice'))
+                self.assertIn('no visible', run_tool(c, 'walk', {'name': name},
+                              channel='public', sender='Alice', cfg=bot.cfg))
+            self.assertFalse(packets)
+        c.beings[npc_id] = npc
+        self.assertEqual(bot._agent_npcs(), [npc])
+
     def test_item_notes_respect_private_goal(self):
         bot, c, packets, npc_id = self._planning_bot()
         bot.agent.begin('Find powder', 'town', 'Alice', 'whisper')

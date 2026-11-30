@@ -91,6 +91,7 @@ try:
         build_tool_specs,
         is_monster,
         is_npc,
+        is_warp_being,
         run_tool,
     )
     _TOOLS_AVAILABLE = True
@@ -558,6 +559,8 @@ class NpcBot:
                 or npc_id == client.account_id):
             return 'Error: select a visible NPC by its integer ID'
         being = client.beings.get(npc_id)
+        if being is not None and is_warp_being(being):
+            return 'Error: that is a warp, not a character; use reachable_exits for navigation'
         if being is None or not is_npc(being):
             return 'Error: select a visible NPC by its integer ID'
         walk = self._walk_turn
@@ -1770,7 +1773,7 @@ class NpcBot:
         client = self.client
         if client is not None:
             visible = client.nearby_beings(15)
-            beings = [b for b in visible if b.name]
+            beings = [b for b in visible if b.name and not (_TOOLS_AVAILABLE and is_warp_being(b))]
             items = client.nearby_items(15)
             p = client.player
             if client._hunt_type:
@@ -2455,7 +2458,7 @@ class NpcBot:
                     t['function']['name'] in ('npc', 'walk')
                     for t in self.tools or []):
                 for being in client.nearby_beings(15):
-                    if not being.name and not is_monster(being):
+                    if not being.name and not is_monster(being) and not is_warp_being(being):
                         client.request_name(being.block_id)
 
 
