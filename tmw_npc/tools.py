@@ -57,11 +57,12 @@ DIALOG_TOOLS = {'npc', 'npc_next', 'npc_close', 'npc_choose',
 FIRST_NPC_BLOCK_ID = 110000000  # tmwAthena START_NPC_NUM
 
 try:
-    from tmw_mcp.monsters import is_warp_being
-except ImportError:  # Older clients do not expose the server's warp markers.
+    from tmw_mcp.monsters import WARP_CLASS, is_warp_being
+except ImportError:  # Older clients lack the type-only classifier.
+    WARP_CLASS = 45
+
     def is_warp_being(b):
-        return b.species == 45 or (b.block_id >= FIRST_NPC_BLOCK_ID and
-                                   b.name in (f'w\x06{b.block_id}', f'w{b.block_id}'))
+        return getattr(b, 'species', None) == WARP_CLASS
 
 
 def is_monster(being) -> bool:

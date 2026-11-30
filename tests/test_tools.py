@@ -839,8 +839,8 @@ class HandleResultTest(unittest.TestCase):
         bot, c, packets, npc_id = self._planning_bot()
         warp_id = 110001675
         npc = c.beings.pop(npc_id)
-        for species, name in ((45, ''), (0, f'w\x06{warp_id}'), (0, f'w{warp_id}')):
-            warp = SimpleNamespace(block_id=warp_id, species=species, name=name,
+        for name in ('', 'Cave Door', f'w\x06{warp_id}'):
+            warp = SimpleNamespace(block_id=warp_id, species=45, name=name,
                                    x=1, y=0, max_hp=0)
             c.beings[warp_id] = warp
             bot.agent.due = 0
@@ -855,6 +855,8 @@ class HandleResultTest(unittest.TestCase):
             self.assertFalse(packets)
         c.beings[npc_id] = npc
         self.assertEqual(bot._agent_npcs(), [npc])
+        warp.species = 100
+        self.assertIn(warp, bot._agent_npcs())
 
     def test_item_notes_respect_private_goal(self):
         bot, c, packets, npc_id = self._planning_bot()
