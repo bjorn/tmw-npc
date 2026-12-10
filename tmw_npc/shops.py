@@ -13,7 +13,6 @@ except ImportError:  # Older client versions don't expose sellProtected.
 
 SHOP_TOOLS = {'browse_shop', 'buy', 'sell'}
 SHOP_TIMEOUT = 10
-SHOP_RANGE = 15  # tmwAthena npc_checknear: configured area_size (14) plus one.
 DEFAULT_SPEND_LIMIT = 500
 
 

@@ -38,6 +38,15 @@ class ChatClientTest(unittest.TestCase):
         return HTTPError(self.client.endpoint, status, 'error', headers,
                          io.BytesIO(b'upstream call failed'))
 
+    @patch('tmw_npc.llm.urllib.request.urlopen')
+    def test_chime_skips_thinking_without_changing_afterthoughts(self, urlopen):
+        for kind in ('chime', 'afterthought'):
+            urlopen.return_value = io.BytesIO(b'{"choices":[{"message":{"content":"hi"}}]}')
+            self.client.complete([], kind=kind)
+            payload = json.loads(urlopen.call_args.args[0].data)
+            self.assertEqual(payload.get('chat_template_kwargs'),
+                             {'enable_thinking': False} if kind == 'chime' else None)
+
     @patch('tmw_npc.llm.time.sleep')
     @patch('tmw_npc.llm.urllib.request.urlopen')
     def test_retries_503_then_returns_completion(self, urlopen, sleep):

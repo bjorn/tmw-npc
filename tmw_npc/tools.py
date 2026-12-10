@@ -8,6 +8,7 @@ the game thread.
 """
 
 import logging
+from collections import deque
 
 from tmw_mcp.commands import TOOL_SPECS, execute_tool_command
 from tmw_mcp.items import item_name
@@ -15,6 +16,7 @@ from tmw_mcp.maps import load_collision
 
 from .chatlogic import clean_reply, reply_budget, reply_prefix
 from .shops import SHOP_TOOLS, shop_spec
+from .world import NPC_INTERACTION_RANGE
 
 log = logging.getLogger(__name__)
 
@@ -140,7 +142,8 @@ def build_tool_specs(allow: list[str] | None,
         elif name == 'walk' and 'go_to_exit' in _SPECS:
             spec = dict(_SPECS['walk'],
                         description='Walk to coordinates (x, y), or pass '
-                                    'name alone to walk next to a visible player or NPC. '
+                                    'name alone to approach a visible player or NPC. '
+                                    'For NPCs, prefer adjacent, otherwise as close as reachable within talking range. '
                                     'This does not follow a moving target.',
                         parameters={
                             'type': 'object',
@@ -241,6 +244,29 @@ def build_tool_specs(allow: list[str] | None,
     return out
 
 
+def _closest_talking_tile(cmap, start, target, occupied):
+    """After cardinal adjacency fails, search reachable tiles in walking order."""
+    if not cmap.is_walkable(*start):
+        return None
+    queue = deque([start])
+    seen = {start}
+    best_distance, best = float('inf'), None
+    while queue:
+        x, y = queue.popleft()
+        dx, dy = abs(target.x - x), abs(target.y - y)
+        distance = dx * dx + dy * dy
+        if (max(dx, dy) <= NPC_INTERACTION_RANGE and distance < best_distance
+                and (x, y) not in occupied and not cmap.is_warp(x, y)):
+            best_distance, best = distance, (x, y)
+            if distance == 2:  # A diagonal neighbor is the best remaining option.
+                break
+        for tile in cmap._neighbors(x, y):
+            if tile not in seen and not cmap.is_warp(*tile):
+                seen.add(tile)
+                queue.append(tile)
+    return best
+
+
 def _walk_to_named_being(client, name, notify=None, *, npc_only=False) -> str:
     if not isinstance(name, str) or not name.strip():
         return 'Error: walk name must be a nonempty string'
@@ -271,9 +297,19 @@ def _walk_to_named_being(client, name, notify=None, *, npc_only=False) -> str:
         path = cmap.find_path(*start, x, y, avoid_warps=True)
         if path is not None:
             routes.append((len(path), x, y))
-    if not routes:
+    proximity = 'next to'
+    if routes:
+        _, x, y = min(routes)
+    elif is_npc(target):
+        tile = _closest_talking_tile(cmap, start, target, occupied)
+        if tile is None:
+            return f'Error: no reachable unoccupied tile within talking range of {target.name}'
+        if tile == start:
+            return f'Already at the closest reachable tile within talking range of {target.name}: {start}'
+        x, y = tile
+        proximity = 'within talking range of'
+    else:
         return f'Error: no reachable unoccupied tile next to {target.name}'
-    _, x, y = min(routes)
     outcome = None
 
     def on_walk_done(success, x, y):
@@ -285,8 +321,8 @@ def _walk_to_named_being(client, name, notify=None, *, npc_only=False) -> str:
 
     client.walk_path(x, y, callback=on_walk_done, avoid_warps=True)
     if outcome is False:
-        return f'Error: no walkable route next to {target.name}'
-    return f'Walking next to {target.name} at ({x}, {y})'
+        return f'Error: no walkable route {proximity} {target.name}'
+    return f'Walking {proximity} {target.name} at ({x}, {y})'
 
 
 def run_tool(client, name: str, args: dict, *, channel: str,

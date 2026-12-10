@@ -34,8 +34,8 @@ def _tool(verb, description, **fields):
 
 TOOLS = [
     _tool('focus', 'Choose a visible NPC by exact name and explain why.', name='string', why='string'),
-    _tool('approach', 'Walk next to the selected NPC and wait for arrival.'),
-    _tool('listen', 'Interact with the selected adjacent NPC, including to turn in a quest.'),
+    _tool('approach', 'Walk next to the selected NPC, or as close as reachable within talking range. Wait for arrival.'),
+    _tool('listen', 'Talk to the selected NPC within interaction range, including across a counter or to turn in a quest.'),
     _tool('adopt_quest', 'Track a concrete objective based on an NPC quote from this task. '
           'Preserve any player goal. Specify the outcome that would confirm completion.',
           objective='string', evidence='string', success='string'),

@@ -266,6 +266,28 @@ class RunToolTest(unittest.TestCase):
         self.assertEqual(result, 'Walking next to Sorfina at (53, 51)')
         self.assertEqual(self.client.calls, [('walk', 53, 51, 'avoid_warps')])
 
+    def test_npc_walk_uses_closest_reachable_free_nonwarp_tile(self):
+        npc_id = 110000001
+        self.client.beings = {
+            npc_id: SimpleNamespace(block_id=npc_id, species=154, max_hp=0,
+                                    name='Cooky', x=55, y=50),
+            101: SimpleNamespace(block_id=101, name='Visitor', x=53, y=51),
+        }
+        # A counter separates the room from Cooky's walkable side. The
+        # closest tile on our side is a warp; another visitor blocks one tie.
+        cmap = CollisionMap('test', 58, 54, [[x != 54 for x in range(58)]
+                                             for _ in range(54)], [(53, 50, 1, 1)])
+        with patch('tmw_npc.tools.load_collision', return_value=cmap):
+            result = run_tool(self.client, 'walk', {'name': 'Cooky'},
+                              channel='public', sender='A', cfg=CFG)
+            self.assertEqual(self.client.calls, [('walk', 53, 49, 'avoid_warps')])
+            self.assertIn('within talking range', result)
+            self.client.beings[npc_id].x = 70
+            result = run_tool(self.client, 'walk', {'name': 'Cooky'},
+                              channel='public', sender='A', cfg=CFG)
+            self.assertIn('Error: no reachable unoccupied tile within talking range', result)
+            self.assertEqual(len(self.client.calls), 1)
+
     @unittest.skipUnless('go_to_exit' in {s['name'] for s in TOOL_SPECS},
                          'requires warp-aware walking in tmw-mcp')
     def test_walk_by_name_approaches_player_or_npc(self):
@@ -818,6 +840,21 @@ class HandleResultTest(unittest.TestCase):
         bot.agent.due = 0
         bot._tick_agent()
         self.assertTrue(bot._slow_jobs.empty())
+
+    def test_planner_can_listen_from_best_available_position(self):
+        bot, client, packets, npc_id = self._planning_bot()
+        self._decide(bot, 'focus', name='Vincent', why='Ask about town.')
+        client.beings[npc_id].x = client.beings[npc_id].y = 15
+        cmap = CollisionMap('town', 16, 16, [[x == y == 0 for x in range(16)]
+                                             for y in range(16)])
+        with patch('tmw_npc.tools.load_collision', return_value=cmap):
+            self._decide(bot, 'approach')
+        self.assertFalse(bot.agent.waiting)
+        self.assertEqual(bot.agent.goal.failures, 0)
+        self.assertFalse(packets)
+        self._decide(bot, 'listen')
+        self.assertEqual(packets, [build_npc_click(npc_id)])
+        self.assertEqual(bot.agent.waiting, 'dialog')
 
     def test_planner_browses_and_remembers_shop_without_trading(self):
         bot, c, packets, npc_id = self._planning_bot()
@@ -1461,6 +1498,16 @@ class HandleResultTest(unittest.TestCase):
         # The mention line is not part of the chatter prompt.
         self.assertEqual(job.messages[-1]['content'],
                          'Rill-: anyone selling apples?')
+        # Even when the timer is due, silence must not replay old lines.
+        bot._chime_at = 0.0
+        bot._dispatch_chime()
+        self.assertTrue(bot._slow_jobs.empty())
+        bot.handle_event('chat', SimpleNamespace(
+            block_id=5, message='Rill- : found some!'))
+        bot._chime_at = 0.0
+        bot._dispatch_chime()
+        self.assertEqual(bot._slow_jobs.get_nowait().messages[-1]['content'],
+                         'Rill-: found some!')
         # A chime reply is plain public speech, no sender prefix.
         res = self._text_result(reply='I have apples!',
                                 kind='chime', channel='public')

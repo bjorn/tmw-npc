@@ -53,8 +53,8 @@ from .config import load_config, llm_token, resolve_system_prompt
 from .llm import ChatClient, Completion, LlmError
 from .memory import Memory
 from .ratelimit import RateLimiter
-from .shops import DEFAULT_SPEND_LIMIT, SHOP_RANGE, SHOP_TIMEOUT, SHOP_TOOLS, Shop, authorized_limit, matches_item, sale_warning
-from .world import PRIMER
+from .shops import DEFAULT_SPEND_LIMIT, SHOP_TIMEOUT, SHOP_TOOLS, Shop, authorized_limit, matches_item, sale_warning
+from .world import NPC_INTERACTION_RANGE, PRIMER
 
 try:
     from tmw_mcp.items import describe_item
@@ -818,7 +818,7 @@ class NpcBot:
         client = self.client
         npc = client.beings.get(self._shop.npc_id)
         return (npc is not None and
-                max(abs(npc.x - client.player.x), abs(npc.y - client.player.y)) <= SHOP_RANGE)
+                max(abs(npc.x - client.player.x), abs(npc.y - client.player.y)) <= NPC_INTERACTION_RANGE)
 
     def _shop_event(self, event, packet):
         shop, client = self._shop, self.client
@@ -1261,7 +1261,7 @@ class NpcBot:
         return True
 
     def _agent_npcs(self):
-        return [b for b in self.client.nearby_beings(15)
+        return [b for b in self.client.nearby_beings(NPC_INTERACTION_RANGE)
                 if b.name and is_npc(b) and not (self.password and self.password in b.name)]
 
     def _tick_agent(self):
@@ -1429,8 +1429,7 @@ class NpcBot:
                                    cfg=self.cfg, notify=arrival)
                 if outcome.startswith(('Already', 'Error', 'BLOCKED')):
                     a.waiting = ''
-            elif (call.name == 'listen' and
-                  max(abs(npc.x - c.player.x), abs(npc.y - c.player.y)) <= 1):
+            elif call.name == 'listen':
                 if npc.name not in goal.attempted:
                     goal.attempted.append(npc.name)
                 a.save()
@@ -1439,9 +1438,9 @@ class NpcBot:
                     a.visited = (a.visited + [self._agent_place(npc.name)])[-32:]
                     a.waiting, a.deadline = 'dialog', time.monotonic() + 90
         if not outcome:
-            outcome = 'Error: unavailable, ambiguous, already attempted, or not adjacent.'
+            outcome = 'Error: unavailable, ambiguous, already attempted, or outside talking range.'
         a.record_call(call, outcome)
-        if outcome.startswith(('Already', 'Error', 'BLOCKED')):
+        if outcome.startswith(('Error', 'BLOCKED')):
             goal.failures += 1
         elif call.name == 'inspect_inventory' and ' '.join(outcome.split())[:400] in goal.observations:
             goal.failures += 1
@@ -1873,17 +1872,18 @@ class NpcBot:
         if (self.llm_slow is None or not self._ambient
                 or self.cfg['chime_interval'] <= 0):
             return
-        if time.monotonic() < self._chime_at:
+        now = time.monotonic()
+        if now < self._chime_at:
             return
+        self._chime_at = now + self.cfg['chime_interval']
+        unread = self._ambient_total - self._ambient_seen
+        if not unread:
+            return
+        self._ambient_seen = self._ambient_total
         # New lines since the last pass, minus ones that mentioned us
         # (those already get a reply turn).
-        fresh = [line for line
-                 in list(self._ambient)[
-                     self._ambient_seen - self._ambient_total:]
+        fresh = [line for line in list(self._ambient)[-unread:]
                  if not self.mention.search(line)]
-        self._chime_at = (time.monotonic()
-                          + self.cfg['chime_interval'])
-        self._ambient_seen = self._ambient_total
         if not fresh:
             return
         self._enqueue_job(LlmJob(

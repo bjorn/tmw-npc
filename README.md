@@ -144,8 +144,7 @@ See `npc-config.example.json` for every option. Highlights:
   `{name}` in the prompt is replaced by the character name.
 - `llm_model`, `llm_endpoint`, `llm_token_env`: the backend.
   `llm_disable_thinking` (default true) sends
-  `chat_template_kwargs.enable_thinking=false`, which Qwen3 needs to
-  reply in seconds instead of thinking for half a minute first.
+  `chat_template_kwargs.enable_thinking=false` to keep replies fast.
 - `min_reply_interval`, `sender_cooldown`, `whisper_cooldown`: rate
   limits. `sender_cooldown` covers public chat, `whisper_cooldown`
   private whispers; each is per-sender, `min_reply_interval` is global.
@@ -156,7 +155,10 @@ See `npc-config.example.json` for every option. Highlights:
   exposed. `walk` uses the full requested destination, with long
   walks split into shorter segments by tmw-mcp. With a game client
   that supports warp-aware walking, pass `name` instead of `x`
-  and `y` to walk to a reachable tile next to a visible player or NPC.
+  and `y` to walk next to a visible player or NPC. If no adjacent tile is
+  reachable for an NPC, he uses the closest reachable unoccupied tile
+  within the server click range (15 tiles per axis). Individual NPCs
+  can still ask him to move closer.
   This is a one-time walk, not a follow command.
   For requested walks, arrival or failure triggers one follow-up
   with the original request, so the bot can open a requested NPC

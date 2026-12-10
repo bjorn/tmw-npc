@@ -35,7 +35,7 @@ DEFAULTS: dict = {
 
     # LLM backend (OpenAI-compatible chat completions).
     'llm_endpoint': 'https://inference.hetzner.com/v1/chat/completions',
-    'llm_model': 'Qwen/Qwen3.6-35B-A3B-FP8',
+    'llm_model': 'zai-org/GLM-5.3-Flash',
     'llm_token_env': 'HETZNER_INFERENCE_TOKEN',
     'llm_timeout': 30.0,
     'api_debug_log': True,

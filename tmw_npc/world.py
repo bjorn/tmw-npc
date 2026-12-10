@@ -1,5 +1,7 @@
 """Static orientation shared by social and planning turns."""
 
+NPC_INTERACTION_RANGE = 15  # tmwAthena npc_checknear: area_size (14) plus one per axis.
+
 PRIMER = """The Mana World is a shared, persistent tile-based RPG. You are an adventurer
 with your own possessions, relationships and unfinished business, not a guide with a
 copy of the server scripts. A player giving advice, a shopkeeper offering a price and

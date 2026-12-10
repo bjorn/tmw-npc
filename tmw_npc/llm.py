@@ -110,9 +110,8 @@ class ChatClient:
         }
         if tools:
             payload['tools'] = tools
-        if self.disable_thinking:
-            # Qwen3 spends hundreds of hidden reasoning tokens before
-            # answering; that turns a chat reply into a 15-30s wait.
+        if self.disable_thinking or kind == 'chime':
+            # Keep routine chat from spending tokens on hidden reasoning.
             payload['chat_template_kwargs'] = {'enable_thinking': False}
         body = json.dumps(payload).encode('utf-8')
         req = urllib.request.Request(
