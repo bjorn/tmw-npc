@@ -1715,24 +1715,6 @@ class NpcBot:
         allowed = {t['function']['name'] for t in self.tools or []}
         if not self.client or not allowed:
             return False
-        transfer = re.fullmatch(
-            r'(deposit|store|withdraw|retrieve) (all|[0-9]{1,5}|a|an|one|two|three) '
-            r'(.+?)(?: (?:in|into|from) (?:your )?storage)?', directive)
-        if transfer or directive in ('storage', 'list storage', 'show storage', 'check storage'):
-            action, args = 'storage', {}
-            if transfer:
-                verb, qty, item = transfer.groups()
-                action = 'deposit' if verb in ('deposit', 'store') else 'withdraw'
-                count = int(qty) if qty.isdigit() else {
-                    'all': 'all', 'a': 1, 'an': 1, 'one': 1, 'two': 2, 'three': 3}[qty]
-                args = {'item': item, 'count': count}
-            if action not in allowed:
-                return False
-            key = ('w:' if channel == 'whisper' else 'p:') + sender
-            result = self._start_shop(action, args, LlmResult(key, channel, sender, text, ''))
-            if result.startswith(('Error', 'BLOCKED')):
-                self._shop_reply(channel, sender, result.removeprefix('Error: '))
-            return True
         if 'inventory' in allowed and re.fullmatch(
                 r'(?:please )?list (?:all |the |your )*(?:items? in your inventory by (?:their )?)?'
                 r'item ids\b(?: (?:and (?:the )?quantit(?:y|ies)|separated by (?:a )?space|in your inventory))*[.!]?',

@@ -577,10 +577,18 @@ class HandleResultTest(unittest.TestCase):
 
         return bot, packets, receive
 
+    def test_storage_requests_are_left_to_the_model(self):
+        bot, sent, _ = self._storage_bot()
+        for text in ('Npc, store 2 Itens in storage', 'withdraw all Boots', 'list storage'):
+            self.assertFalse(bot._direct_order(text, 'whisper', 'Alice'))
+        self.assertFalse(sent)
+
     @patch('tmw_npc.shops.item_name', return_value='Iten')
     def test_deposit_once_and_wait_for_server(self, _):
         bot, sent, receive = self._storage_bot()
-        self.assertTrue(bot._direct_order('Npc, store 2 Itens in storage', 'whisper', 'Alice'))
+        call = ToolCall(id='c', name='deposit', arguments={'item': 'Iten', 'count': 2})
+        bot._handle_result(self._text_result(user_text='Could you stash a couple of those?',
+                                             tool_calls=[call]))
         self.assertEqual(sent, [build_npc_click(110000001)])
         receive(0xf2, 'HH', 0, 500)
         self.assertEqual(sent[1:], [struct.pack('<HHI', 0xf3, 27, 2), b'\xf7\x00'])
@@ -609,14 +617,16 @@ class HandleResultTest(unittest.TestCase):
 
     @patch('tmw_npc.shops.item_name', return_value='Iten')
     def test_storage_list_and_failed_transfer_always_close(self, _):
-        for order in ('list storage', 'deposit 5 Itens', 'withdraw all Boots'):
+        for action, args in [('storage', {}), ('deposit', {'item': 'Iten', 'count': 5}),
+                             ('withdraw', {'item': 'Boots', 'count': 'all'})]:
             bot, sent, receive = self._storage_bot()
-            bot._direct_order(order, 'whisper', 'Alice')
+            call = ToolCall(id='c', name=action, arguments=args)
+            bot._handle_result(self._text_result(tool_calls=[call]))
             receive(0x01f0, 'HHHBBH10x', 22, 1, 727, 3, 0, 7)
             receive(0xf2, 'HH', 1, 500)
             self.assertEqual(sent, [build_npc_click(110000001), b'\xf7\x00'])
             receive(0xf8)
-            self.assertIn('7 x Iten' if order == 'list storage' else 'No transfer sent',
+            self.assertIn('7 x Iten' if action == 'storage' else 'No transfer sent',
                           bot._recent_events[-1])
 
     def test_explicit_drop_uses_type_id_not_slot_and_waits_for_removal(self):
