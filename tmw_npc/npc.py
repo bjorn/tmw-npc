@@ -53,7 +53,8 @@ from .config import load_config, llm_token, resolve_system_prompt
 from .llm import ChatClient, Completion, LlmError
 from .memory import Memory
 from .ratelimit import RateLimiter
-from .shops import DEFAULT_SPEND_LIMIT, SHOP_TIMEOUT, SHOP_TOOLS, Shop, authorized_limit, matches_item, sale_warning
+from .shops import (DEFAULT_SPEND_LIMIT, SHOP_TIMEOUT, SHOP_TOOLS, STORAGE_TOOLS,
+                    Shop, authorized_limit, matches_item, sale_warning)
 from .world import NPC_INTERACTION_RANGE, PRIMER
 
 try:
@@ -405,6 +406,13 @@ class NpcBot:
                 self._agent_wake('Map changed; the old route ended. Inspect the new surroundings.')
             if self._shop and self._shop_event(etype, data):
                 return
+            if etype == 'storage_open':
+                # A regular NPC click can open a chest without a dialog packet.
+                client.close_storage()
+                self._record_recent_event('Closed storage without transferring items.')
+                return
+            if etype == 'storage_close' and self._dialog:
+                self._dialog = None
             self._record_dialog_event(etype, data)
             drop = self._pending_drop
             if (drop and etype == 'inventory_remove' and
@@ -746,9 +754,25 @@ class NpcBot:
 
     def _start_shop(self, action, args, res):
         client = self.client
-        if (self._shop or self._walk_turn or self._dialog or client.npc_dialog_open
+        if (self._shop or self._walk_turn or self._dialog or self._pending_drop or client.npc_dialog_open
                 or client._auto_attack_target or client._hunt_type):
             return 'Error: finish the current interaction or stop combat first'
+        if action in STORAGE_TOOLS:
+            if not hasattr(client, 'transfer_storage'):
+                return 'Error: update tmw-mcp for storage support'
+            item, count = args.get('item', ''), args.get('count', 0)
+            if (set(args) - {'item', 'count'} or not isinstance(item, str)
+                    or (action != 'storage' and (not item.strip() or not (
+                        count == 'all' or type(count) is int and 1 <= count <= 30000)))):
+                return 'Error: specify one item and a positive quantity or all'
+            chests = [b for b in client.beings.values() if is_npc(b) and
+                      (b.name or '').partition('#')[0].casefold() == 'storage']
+            if len(chests) != 1:
+                return 'Error: I need a visible Storage chest. Bring me near one first.'
+            npc = chests[0]
+            shop = Shop(action, action, npc.name, npc.block_id, res.channel, res.sender,
+                        item.strip(), count)
+            return self._approach_shop(shop, npc, res)
         name, item = args.get('shop'), args.get('item', '')
         side = args.get('list', 'buy') if action == 'browse_shop' else action
         if (not isinstance(name, str) or not name.strip() or not isinstance(item, str)
@@ -786,6 +810,10 @@ class NpcBot:
                 return ('Error: no matching explicit order; browse prices or ask the '
                         'player to specify buy/sell, count and exact item name')
             shop.limit = limit
+        return self._approach_shop(shop, npc, res)
+
+    def _approach_shop(self, shop, npc, res):
+        client = self.client
         self._shop = shop
         self._afterthoughts.pop(res.key, None)
         shop.deadline = time.monotonic() + 60
@@ -822,8 +850,32 @@ class NpcBot:
 
     def _shop_event(self, event, packet):
         shop, client = self._shop, self.client
+        if shop.action in STORAGE_TOOLS:
+            if event == 'storage_open' and shop.phase == 'choice':
+                shop.phase = 'closing'
+                shop.deadline = time.monotonic() + SHOP_TIMEOUT
+                try:
+                    if client.npc_id == shop.npc_id and self._near_shop():
+                        shop.outcome = shop.storage_opened(client)
+                    else:
+                        shop.outcome = 'Storage chest changed. No transfer sent.'
+                finally:
+                    # TMWA processes the transfer and its notifications before close.
+                    client.close_storage()
+                return True
+            if shop.phase == 'closing':
+                if (event == 'storage_add' and shop.action == 'deposit' and shop.quote
+                        and (packet.name_id, packet.amount) == (shop.item_id, shop.count)):
+                    shop.outcome = f'Deposited {shop.quote}.'
+                elif (event == 'storage_remove' and shop.action == 'withdraw' and shop.quote
+                      and (packet.index, packet.amount) == (shop.source_slot, shop.count)):
+                    shop.outcome = f'Withdrew {shop.quote}.'
+                elif event == 'storage_close':
+                    self._finish_shop(shop.outcome or
+                                      f'Unconfirmed {shop.action}: {shop.quote}. Not retrying.')
+                    return True
         if event in ('map_change', 'map_server_change') or event.startswith('npc_'):
-            text = ('Transaction outcome unknown; not retrying.' if shop.phase == 'result'
+            text = ('Transaction outcome unknown; not retrying.' if shop.phase in ('result', 'closing')
                     else 'No transaction sent.')
             self._finish_shop(f'{shop.label}: shop interrupted. {text}',
                               reconnect=shop.phase != 'approach' or event.startswith('npc_'))
@@ -860,6 +912,10 @@ class NpcBot:
     def _check_shop_timeout(self):
         shop = self._shop
         if shop and time.monotonic() >= shop.deadline:
+            if shop.phase == 'closing':
+                self._finish_shop(shop.outcome or 'Storage transfer unconfirmed. Not retrying.',
+                                  reconnect=True)
+                return
             text = (f'Unconfirmed {shop.side}: {shop.quote}. Not retrying. Now '
                     f'{self.client.player.zeny} gp, {shop.current_count(self.client)} carried.'
                     if shop.phase == 'result' else
@@ -1659,6 +1715,24 @@ class NpcBot:
         allowed = {t['function']['name'] for t in self.tools or []}
         if not self.client or not allowed:
             return False
+        transfer = re.fullmatch(
+            r'(deposit|store|withdraw|retrieve) (all|[0-9]{1,5}|a|an|one|two|three) '
+            r'(.+?)(?: (?:in|into|from) (?:your )?storage)?', directive)
+        if transfer or directive in ('storage', 'list storage', 'show storage', 'check storage'):
+            action, args = 'storage', {}
+            if transfer:
+                verb, qty, item = transfer.groups()
+                action = 'deposit' if verb in ('deposit', 'store') else 'withdraw'
+                count = int(qty) if qty.isdigit() else {
+                    'all': 'all', 'a': 1, 'an': 1, 'one': 1, 'two': 2, 'three': 3}[qty]
+                args = {'item': item, 'count': count}
+            if action not in allowed:
+                return False
+            key = ('w:' if channel == 'whisper' else 'p:') + sender
+            result = self._start_shop(action, args, LlmResult(key, channel, sender, text, ''))
+            if result.startswith(('Error', 'BLOCKED')):
+                self._shop_reply(channel, sender, result.removeprefix('Error: '))
+            return True
         if 'inventory' in allowed and re.fullmatch(
                 r'(?:please )?list (?:all |the |your )*(?:items? in your inventory by (?:their )?)?'
                 r'item ids\b(?: (?:and (?:the )?quantit(?:y|ies)|separated by (?:a )?space|in your inventory))*[.!]?',

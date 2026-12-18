@@ -40,7 +40,7 @@ _COMMAND_TEXT = re.compile(
     r'(?:^|\s)/[a-z][\w-]*(?=\s|$)|'
     r'\b(?:npc(?:_\w+)?|walk|go_to_exit|reachable_exits|map|state|inventory|'
     r'attack|hunt|stop_attack|equip|use|stat|browse_shop|buy|sell|emote|trade(?:_\w+)?|remember|say|whisper|'
-    r'pickup|drop|sit|stand|face|respawn|party_reply)\s*(?:\(|\{|[a-z_]+\s*=)|'
+    r'storage|deposit|withdraw|pickup|drop|sit|stand|face|respawn|party_reply)\s*(?:\(|\{|[a-z_]+\s*=)|'
     r'<(?:tool_call|function|parameter)[=>]', re.I)
 
 # Asked some idle seconds after a quick reply, on a thinking-enabled

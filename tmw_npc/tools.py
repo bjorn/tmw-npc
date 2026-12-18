@@ -45,6 +45,7 @@ DEFAULT_TOOL_ALLOW = [
     'emote', 'sit', 'stand', 'face', 'walk', 'pickup', 'drop', 'equip', 'use',
     'respawn', 'party_reply', 'state', 'stat', 'inventory', 'map', 'remember',
     'attack', 'hunt', 'stop_attack', 'browse_shop', 'buy', 'sell', 'item_lore',
+    'storage', 'deposit', 'withdraw',
     'reachable_exits', 'go_to_exit',
     'npc', 'npc_next', 'npc_close', 'npc_choose', 'npc_input_str',
     'npc_input_int',
@@ -114,7 +115,8 @@ TOOL_USAGE_NOTE = (
     'argument; a call with missing arguments does nothing. To talk to a game '
     'NPC, use `npc` with its block ID. Your normal reply text only reaches '
     'players. Use `walk` with `name` to approach a visible player or NPC. '
-    'If the player asks you to walk to them, use their character name.')
+    'If the player asks you to walk to them, use their character name. '
+    'For item storage use storage, deposit or withdraw alone, not npc or drop.')
 
 TOOL_MEMORY_NOTE = (
     'Use the remember tool to store facts worth keeping about people '

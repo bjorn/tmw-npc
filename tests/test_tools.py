@@ -18,7 +18,7 @@ from tmw_mcp.game import GameClient, SP_ZENY
 from tmw_mcp.maps import CollisionMap
 from tmw_mcp.packets import (InventoryAdd, InventoryRemove, NpcChoice, NpcClose, NpcMessage, NpcNext,
                              build_npc_click, build_npc_close,
-                             build_npc_menu_choice, build_npc_next)
+                             build_npc_menu_choice, build_npc_next, parse_packet)
 
 from tmw_npc.agent import TaskLoop
 from tmw_npc.chatlogic import build_mention_pattern
@@ -561,6 +561,63 @@ class HandleResultTest(unittest.TestCase):
         self.assertIsNone(bot._pending_stat)
         self.assertTrue(bot._jobs.empty())
         self.assertIn('save my points', bot.client.calls[-1][-1])
+
+    def _storage_bot(self):
+        bot = self._bot()
+        c = bot.client = GameClient()
+        packets = []
+        c.map_conn = SimpleNamespace(send_packet=packets.append)
+        c.beings[110000001] = SimpleNamespace(
+            block_id=110000001, species=111, max_hp=0, name='Storage#hurns', x=0, y=1)
+        c.inventory[27] = SimpleNamespace(name_id=727, amount=4, equipped=0)
+
+        def receive(code, fmt='', *args):
+            data = struct.pack('<H' + fmt, code, *args)
+            bot.handle_event(*c._handle_packet(parse_packet(code, data)))
+
+        return bot, packets, receive
+
+    @patch('tmw_npc.shops.item_name', return_value='Iten')
+    def test_deposit_once_and_wait_for_server(self, _):
+        bot, sent, receive = self._storage_bot()
+        self.assertTrue(bot._direct_order('Npc, store 2 Itens in storage', 'whisper', 'Alice'))
+        self.assertEqual(sent, [build_npc_click(110000001)])
+        receive(0xf2, 'HH', 0, 500)
+        self.assertEqual(sent[1:], [struct.pack('<HHI', 0xf3, 27, 2), b'\xf7\x00'])
+        receive(0xf4, 'HIH11x', 1, 2, 727)
+        receive(0xf2, 'HH', 1, 500)
+        self.assertEqual(len(sent), 3)
+        self.assertFalse(bot._recent_events)
+        receive(0xf8)
+        self.assertEqual(bot._recent_events[-1], 'Deposited 2 x Iten.')
+        self.assertFalse(bot.client.npc_dialog_open)
+        self.assertIsNone(bot._shop)
+
+    @patch('tmw_npc.shops.item_name', return_value='Iten')
+    def test_withdraw_uses_storage_slot_and_requires_matching_removal(self, _):
+        for slot in (1, 2):
+            bot, sent, receive = self._storage_bot()
+            call = ToolCall(id='c', name='withdraw', arguments={'item': '727', 'count': 'all'})
+            bot._handle_result(self._text_result(user_text='Retrieve my Itens', tool_calls=[call]))
+            receive(0x01f0, 'HHHBBH10x', 22, 1, 727, 3, 0, 7)
+            receive(0xf2, 'HH', 1, 500)
+            self.assertEqual(sent[1:], [struct.pack('<HHI', 0xf5, 1, 7), b'\xf7\x00'])
+            receive(0xf6, 'HI', slot, 7)
+            receive(0xf8)
+            self.assertIn('Withdrew 7 x Iten' if slot == 1 else 'Unconfirmed',
+                          bot._recent_events[-1])
+
+    @patch('tmw_npc.shops.item_name', return_value='Iten')
+    def test_storage_list_and_failed_transfer_always_close(self, _):
+        for order in ('list storage', 'deposit 5 Itens', 'withdraw all Boots'):
+            bot, sent, receive = self._storage_bot()
+            bot._direct_order(order, 'whisper', 'Alice')
+            receive(0x01f0, 'HHHBBH10x', 22, 1, 727, 3, 0, 7)
+            receive(0xf2, 'HH', 1, 500)
+            self.assertEqual(sent, [build_npc_click(110000001), b'\xf7\x00'])
+            receive(0xf8)
+            self.assertIn('7 x Iten' if order == 'list storage' else 'No transfer sent',
+                          bot._recent_events[-1])
 
     def test_explicit_drop_uses_type_id_not_slot_and_waits_for_removal(self):
         bot = self._bot()

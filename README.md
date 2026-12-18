@@ -172,6 +172,12 @@ See `npc-config.example.json` for every option. Highlights:
   controller checks the cost and waits for each confirmed increase. The
   model receives one final outcome to report, not one turn per level.
   `cancel stats` stops future increases, not a packet already sent.
+- Near a visible Storage chest, try "Inferious, list storage",
+  "deposit 2 Itens" or "withdraw all Itens". Use an exact name or item
+  type ID, not a slot. Inferious approaches the chest, requests at most
+  one transfer, then closes it and reports the server result. Equipped
+  items and ambiguous stacks are skipped. This requires a `tmw-mcp`
+  checkout with storage support and does not use banker menus or GP.
 - "Inferious, drop 2 Itens" or "drop all Itens" drops from a single
   unequipped stack on an explicit player order. Item type IDs work too.
   This puts items on the ground for anyone to take, not into a player's
