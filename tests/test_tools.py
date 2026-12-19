@@ -583,51 +583,120 @@ class HandleResultTest(unittest.TestCase):
             self.assertFalse(bot._direct_order(text, 'whisper', 'Alice'))
         self.assertFalse(sent)
 
-    @patch('tmw_npc.shops.item_name', return_value='Iten')
-    def test_deposit_once_and_wait_for_server(self, _):
+    def _storage_call(self, bot, action, **args):
+        bot._dispatch_dialog()
+        job = bot._jobs.get_nowait()
+        self.assertIn(action, [t['function']['name'] for t in job.tools])
+        self._dialog_reply(bot, job, ToolCall(id='c', name=action, arguments=args))
+        return job
+
+    def _open_storage(self):
         bot, sent, receive = self._storage_bot()
-        call = ToolCall(id='c', name='deposit', arguments={'item': 'Iten', 'count': 2})
-        bot._handle_result(self._text_result(user_text='Could you stash a couple of those?',
+        call = ToolCall(id='c', name='npc', arguments={'npc_id': 110000001})
+        bot._handle_result(self._text_result(reply='', user_text='Could you stash a couple of those?',
                                              tool_calls=[call]))
         self.assertEqual(sent, [build_npc_click(110000001)])
         receive(0xf2, 'HH', 0, 500)
-        self.assertEqual(sent[1:], [struct.pack('<HHI', 0xf3, 27, 2), b'\xf7\x00'])
+        return bot, sent, receive
+
+    @patch('tmw_npc.storage.item_name', return_value='Iten')
+    def test_storage_multiple_transfers_and_server_feedback(self, _):
+        bot, sent, receive = self._open_storage()
+        job = self._storage_call(bot, 'deposit', item='Iten', count=2)
+        self.assertIn('stash a couple', job.messages[-1]['content'])
+        self.assertEqual(sent[1:], [struct.pack('<HHI', 0xf3, 27, 2)])
+        bot._dispatch_dialog()
+        self.assertTrue(bot._jobs.empty())
         receive(0xf4, 'HIH11x', 1, 2, 727)
         receive(0xf2, 'HH', 1, 500)
-        self.assertEqual(len(sent), 3)
-        self.assertFalse(bot._recent_events)
+        receive(0xaf, 'HH', 27, 2)
+        job = self._storage_call(bot, 'storage')
+        self.assertIn('Deposited 2 x Iten.', job.messages[-1]['content'])
+        job = self._storage_call(bot, 'withdraw', item='727', count='all')
+        self.assertIn('Storage 1/500: 2 x Iten', job.messages[-1]['content'])
+        self.assertEqual(sent[-1], struct.pack('<HHI', 0xf5, 1, 2))
+        receive(0xf6, 'HI', 2, 2)
+        bot._dispatch_dialog()
+        self.assertTrue(bot._jobs.empty())
+        receive(0xf6, 'HI', 1, 2)
+        job = self._storage_call(bot, 'close_storage')
+        self.assertIn('Withdrew 2 x Iten.', job.messages[-1]['content'])
+        self.assertEqual(sent[-1], b'\xf7\x00')
         receive(0xf8)
-        self.assertEqual(bot._recent_events[-1], 'Deposited 2 x Iten.')
+        report = bot._jobs.get_nowait()
+        self.assertEqual(report.kind, 'storage_result')
+        self.assertIn('Withdrew 2 x Iten.', report.messages[-1]['content'])
         self.assertFalse(bot.client.npc_dialog_open)
-        self.assertIsNone(bot._shop)
+        self.assertIsNone(bot._dialog)
 
-    @patch('tmw_npc.shops.item_name', return_value='Iten')
-    def test_withdraw_uses_storage_slot_and_requires_matching_removal(self, _):
-        for slot in (1, 2):
-            bot, sent, receive = self._storage_bot()
-            call = ToolCall(id='c', name='withdraw', arguments={'item': '727', 'count': 'all'})
-            bot._handle_result(self._text_result(user_text='Retrieve my Itens', tool_calls=[call]))
-            receive(0x01f0, 'HHHBBH10x', 22, 1, 727, 3, 0, 7)
-            receive(0xf2, 'HH', 1, 500)
-            self.assertEqual(sent[1:], [struct.pack('<HHI', 0xf5, 1, 7), b'\xf7\x00'])
-            receive(0xf6, 'HI', slot, 7)
-            receive(0xf8)
-            self.assertIn('Withdrew 7 x Iten' if slot == 1 else 'Unconfirmed',
-                          bot._recent_events[-1])
+    def test_closed_storage_returns_recovery_advice_to_model(self):
+        bot, sent, _ = self._storage_bot()
+        bot.client.beings.clear()
+        call = ToolCall(id='c', name='storage', arguments={})
+        bot._handle_result(self._text_result(reply='', tool_calls=[call]))
+        job = bot._jobs.get_nowait()
+        self.assertIn('banker', job.messages[-2]['content'])
+        self.assertFalse(sent)
 
-    @patch('tmw_npc.shops.item_name', return_value='Iten')
-    def test_storage_list_and_failed_transfer_always_close(self, _):
-        for action, args in [('storage', {}), ('deposit', {'item': 'Iten', 'count': 5}),
-                             ('withdraw', {'item': 'Boots', 'count': 'all'})]:
-            bot, sent, receive = self._storage_bot()
-            call = ToolCall(id='c', name=action, arguments=args)
-            bot._handle_result(self._text_result(tool_calls=[call]))
-            receive(0x01f0, 'HHHBBH10x', 22, 1, 727, 3, 0, 7)
-            receive(0xf2, 'HH', 1, 500)
-            self.assertEqual(sent, [build_npc_click(110000001), b'\xf7\x00'])
-            receive(0xf8)
-            self.assertIn('7 x Iten' if action == 'storage' else 'No transfer sent',
-                          bot._recent_events[-1])
+    def test_storage_discards_decision_after_requester_interruption(self):
+        bot, sent, receive = self._open_storage()
+        bot._dispatch_dialog()
+        job = bot._jobs.get_nowait()
+        bot._queue_text('w:Alice', 'whisper', 'Alice', 'Actually, hold on.')
+        call = ToolCall(id='c', name='deposit', arguments={'item': '727', 'count': 1})
+        self._dialog_reply(bot, job, call)
+        self.assertEqual(sent[1:], [b'\xf7\x00'])
+        receive(0xf8)
+        self.assertIsNone(bot._dialog)
+
+    def test_storage_without_a_request_closes_without_moving_items(self):
+        bot, sent, receive = self._storage_bot()
+        receive(0xf2, 'HH', 0, 500)
+        receive(0xf8)
+        self.assertEqual(sent, [b'\xf7\x00'])
+        self.assertTrue(bot._jobs.empty())
+
+    @patch('tmw_npc.storage.item_name', return_value='Iten')
+    def test_storage_failure_and_timeout_do_not_repeat(self, _):
+        bot, sent, receive = self._open_storage()
+        self._storage_call(bot, 'deposit', item='Iten', count=5)
+        job = self._storage_call(bot, 'deposit', item='Iten', count=1)
+        self.assertIn('No transfer sent', job.messages[-1]['content'])
+        bot._dialog.deadline = 0
+        bot._dispatch_dialog()
+        self._dialog_reply(bot, job, ToolCall(id='c', name='deposit', arguments={'item': 'Iten', 'count': 1}))
+        self.assertEqual(sent[1:], [struct.pack('<HHI', 0xf3, 27, 1), b'\xf7\x00'])
+        receive(0xf8)
+        self.assertIn('Unconfirmed deposit', bot._jobs.get_nowait().messages[-1]['content'])
+
+    def test_banker_storage_with_and_without_close2(self):
+        for close_first in (False, True):
+            bot, sent, npc_id = self._open_menu()
+            c = bot.client
+            c.npc_choices = ['Open my storage', 'Deposit', 'Withdraw', 'Nevermind']
+            self._storage_call(bot, 'npc_choose', choice=1)
+            if close_first:
+                close = struct.pack('<HIH8x', 0x212, npc_id, 5)
+                bot.handle_event(*c._handle_packet(parse_packet(0x212, close)))
+                bot._dispatch_dialog()
+                self.assertEqual(sent[-1], build_npc_close(npc_id))
+            bot.handle_event(*c._handle_packet(parse_packet(0xf2, struct.pack('<HHH', 0xf2, 0, 500))))
+            self._storage_call(bot, 'storage')
+            job = self._storage_call(bot, 'close_storage')
+            self.assertIn('Storage 0/500', job.messages[-1]['content'])
+            bot.handle_event(*c._handle_packet(parse_packet(0xf8, b'\xf8\x00')))
+            self.assertEqual(bot._jobs.get_nowait().kind, 'storage_result')
+            if not close_first:
+                bot.handle_event(*c._handle_packet(NpcNext(npc_id=npc_id)))
+                bot._dispatch_dialog()
+                self.assertEqual(sent[-1], build_npc_next(npc_id))
+                bot.handle_event(*c._handle_packet(NpcChoice(npc_id=npc_id, choices=c.npc_choices)))
+                job = self._storage_call(bot, 'npc_choose', choice=4)
+                self.assertIn('Item storage finished', job.messages[-1]['content'])
+                bot.handle_event(*c._handle_packet(NpcClose(npc_id=npc_id)))
+                bot._dispatch_dialog()
+            self.assertIsNone(bot._dialog)
+            self.assertFalse(c.npc_dialog_open)
 
     def test_explicit_drop_uses_type_id_not_slot_and_waits_for_removal(self):
         bot = self._bot()

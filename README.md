@@ -173,11 +173,12 @@ See `npc-config.example.json` for every option. Highlights:
   model receives one final outcome to report, not one turn per level.
   `cancel stats` stops future increases, not a packet already sent.
 - Ask Inferious what's in storage, to put something away or to get it
-  back. The model chooses `storage`, `deposit` or `withdraw` and identifies
-  items by name or type ID. Inferious approaches a visible chest, requests at most
-  one transfer, then closes it and reports the server result. Equipped
-  items and ambiguous stacks are skipped. This requires a `tmw-mcp`
-  checkout with storage support and does not use banker menus or GP.
+  back. The model can open a chest or use an NPC's item storage menu.
+  While storage is open it can inspect `inventory` and `storage`, then
+  `deposit` or `withdraw` by item name or type ID. It receives server
+  feedback before choosing the next transfer. `close_storage` returns
+  to the NPC if the dialogue continues. Equipped items and ambiguous
+  stacks are skipped. This needs a `tmw-mcp` checkout with storage support.
 - "Inferious, drop 2 Itens" or "drop all Itens" drops from a single
   unequipped stack on an explicit player order. Item type IDs work too.
   This puts items on the ground for anyone to take, not into a player's

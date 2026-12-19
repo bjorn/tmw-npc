@@ -16,6 +16,7 @@ from tmw_mcp.maps import load_collision
 
 from .chatlogic import clean_reply, reply_budget, reply_prefix
 from .shops import SHOP_TOOLS, shop_spec
+from .storage import CLOSED, STORAGE_TOOLS, storage_spec
 from .world import NPC_INTERACTION_RANGE
 
 log = logging.getLogger(__name__)
@@ -45,7 +46,7 @@ DEFAULT_TOOL_ALLOW = [
     'emote', 'sit', 'stand', 'face', 'walk', 'pickup', 'drop', 'equip', 'use',
     'respawn', 'party_reply', 'state', 'stat', 'inventory', 'map', 'remember',
     'attack', 'hunt', 'stop_attack', 'browse_shop', 'buy', 'sell', 'item_lore',
-    'storage', 'deposit', 'withdraw',
+    'storage', 'deposit', 'withdraw', 'close_storage',
     'reachable_exits', 'go_to_exit',
     'npc', 'npc_next', 'npc_close', 'npc_choose', 'npc_input_str',
     'npc_input_int',
@@ -116,7 +117,8 @@ TOOL_USAGE_NOTE = (
     'NPC, use `npc` with its block ID. Your normal reply text only reaches '
     'players. Use `walk` with `name` to approach a visible player or NPC. '
     'If the player asks you to walk to them, use their character name. '
-    'For item storage use storage, deposit or withdraw alone, not npc or drop.')
+    'For item storage, first use npc on a chest or ask a banker to open item storage. '
+    'Wait for the storage window before storage, deposit or withdraw. Close it when done.')
 
 TOOL_MEMORY_NOTE = (
     'Use the remember tool to store facts worth keeping about people '
@@ -132,7 +134,9 @@ def build_tool_specs(allow: list[str] | None,
     for name in names:
         if name == 'remember' and not with_memory:
             continue
-        if name in SHOP_TOOLS:
+        if name in STORAGE_TOOLS:
+            spec = storage_spec(name)
+        elif name in SHOP_TOOLS:
             spec = shop_spec(name)
         elif name == 'item_lore':
             spec = dict(name=name, description='Read client item description and related firsthand '
@@ -336,6 +340,9 @@ def run_tool(client, name: str, args: dict, *, channel: str,
     args = dict(args)
     if name == 'drop':
         return 'Error: dropping requires an explicit managed player order'
+    if name in STORAGE_TOOLS:
+        return ('Error: storage is busy with another interaction.'
+                if getattr(client, 'storage_status', None) else CLOSED)
     if name in SHOP_TOOLS | {'shop_buy', 'shop_sell'}:
         return 'Error: a direct managed shop interaction is required'
 
