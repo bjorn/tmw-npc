@@ -21,11 +21,15 @@ def storage_spec(action):
         props['item'] = {'type': 'string', 'description': 'Exact name or item type ID, not slot'}
         description = 'List open item storage, optionally filtered by item.'
     if action in ('deposit', 'withdraw'):
+        source = 'inventory' if action == 'deposit' else 'storage'
+        props['index'] = {'type': 'integer', 'minimum': 2 if action == 'deposit' else 1,
+                          'description': f'Source slot shown by {source}. Use for duplicate items.'}
         props['count'] = {'oneOf': [{'type': 'integer', 'minimum': 1, 'maximum': 30000},
                                     {'type': 'string', 'enum': ['all']}]}
-        required = ['item', 'count']
+        required = ['count']
         direction = 'into open storage' if action == 'deposit' else 'from open storage into inventory'
-        description = f'Move one stack {direction}. Only for a player request. Never moves GP.'
+        description = (f'Move one stack {direction} by item or index. If both are given they '
+                       'must match. Only for a player request. Never moves GP.')
     return {'name': action, 'description': description, 'parameters': {
         'type': 'object', 'properties': props, 'required': required, 'additionalProperties': False}}
 
@@ -58,8 +62,8 @@ class StorageSession:
 
     def inspect(self, client, selector=''):
         status = client.storage_status
-        rows = [f'{i.amount} x {item_name(i.name_id)} ({i.name_id})'
-                for i in client.storage.values()
+        rows = [f'{i.amount} x {item_name(i.name_id)} (item ID {i.name_id}, slot {idx})'
+                for idx, i in client.storage.items()
                 if not selector or matches_item(selector, item_name(i.name_id), i.name_id)]
         return f'Storage {status.used}/{status.capacity}: ' + (', '.join(rows) or 'no items found')
 
@@ -70,13 +74,19 @@ class StorageSession:
         if action == 'storage' and not args.keys() - {'item'}:
             self.observe(self.inspect(client, selector))
             return
-        if action not in ('deposit', 'withdraw') or set(args) != {'item', 'count'} or not selector.strip():
-            raise ValueError('Specify an item and a positive quantity or all.')
+        if (action not in ('deposit', 'withdraw') or args.keys() - {'item', 'index', 'count'}
+                or 'count' not in args or not (selector.strip() or 'index' in args)):
+            raise ValueError('Specify an item or source slot and a positive quantity or all.')
         source = client.inventory if action == 'deposit' else client.storage
+        index = args.get('index')
+        if 'index' in args and type(index) is not int:
+            raise ValueError('The source slot must be an integer.')
         matches = [(idx, i) for idx, i in source.items()
-                   if matches_item(selector, item_name(i.name_id), i.name_id)]
+                   if (index is None or idx == index)
+                   and (action == 'withdraw' or not i.equipped)
+                   and (not selector or matches_item(selector, item_name(i.name_id), i.name_id))]
         if len(matches) != 1:
-            raise ValueError('No unique matching stack. Check the exact name or item type ID.')
+            raise ValueError('No unique matching stack. Check the source slots and pass index.')
         index, item = matches[0]
         count = item.amount if args['count'] == 'all' else args['count']
         client.transfer_storage(index, count, withdraw=action == 'withdraw')

@@ -172,6 +172,16 @@ class BuildToolSpecsTest(unittest.TestCase):
         self.assertNotIn('follow', [s['function']['name']
                                     for s in build_tool_specs(None)])
 
+    def test_inventory_and_storage_slots_are_distinct_from_item_ids(self):
+        parameters = {s['function']['name']: s['function']['parameters']
+                      for s in build_tool_specs(None)}
+        for action in ('sell', 'deposit', 'withdraw'):
+            spec = parameters[action]
+            self.assertEqual(spec['properties']['index']['type'], 'integer')
+            self.assertIn('count', spec['required'])
+            self.assertNotIn('item', spec['required'])
+        self.assertNotIn('index', parameters['buy']['properties'])
+
 
 class RunToolTest(unittest.TestCase):
     def setUp(self):
@@ -629,6 +639,30 @@ class HandleResultTest(unittest.TestCase):
         self.assertFalse(bot.client.npc_dialog_open)
         self.assertIsNone(bot._dialog)
 
+    @patch('tmw_npc.storage.item_name', return_value='Knife')
+    def test_storage_resolves_duplicate_gear_by_source_slot(self, _):
+        bot, sent, receive = self._open_storage()
+        receive(0xa4, 'HHHB15xHHB15x', 44, 6, 1201, 4, 7, 1201, 4)
+        receive(0xa6, 'HHHB15xHHB15x', 44, 1, 1201, 4, 2, 1201, 4)
+        self._storage_call(bot, 'storage')
+        job = self._storage_call(bot, 'deposit', item='Knife', count=1)
+        self.assertIn('slot 1', job.messages[-1]['content'])
+        self.assertIn('slot 2', job.messages[-1]['content'])
+        self._storage_call(bot, 'deposit', item='727', index=6, count=1)
+        self._storage_call(bot, 'withdraw', index=True, count=1)
+        bot.client.inventory[7].equipped = 1
+        self._storage_call(bot, 'deposit', index=7, count=1)
+        self.assertEqual(len(sent), 1)
+        self._storage_call(bot, 'deposit', index=6, count='all')
+        self.assertEqual(sent[-1], struct.pack('<HHI', 0xf3, 6, 1))
+        receive(0xf4, 'HIH11x', 3, 1, 1201)
+        receive(0xaf, 'HH', 6, 1)
+        self._storage_call(bot, 'withdraw', index=2, item='1201', count=1)
+        self.assertEqual(sent[-1], struct.pack('<HHI', 0xf5, 2, 1))
+        receive(0xf6, 'HI', 2, 1)
+        self.assertIsNone(bot._dialog.storage.pending)
+        self.assertEqual(len(sent), 3)
+
     def test_closed_storage_returns_recovery_advice_to_model(self):
         bot, sent, _ = self._storage_bot()
         bot.client.beings.clear()
@@ -907,6 +941,41 @@ class HandleResultTest(unittest.TestCase):
                     self.assertIn('Server rejected sell', bot._recent_events[-1])
                 else:
                     self.assertFalse(orders)
+
+    def test_sell_one_of_several_knives_by_inventory_slot(self):
+        bot, client, packets, npc_id = self._planning_bot()
+        gear = struct.pack('<HH', 0xa4, 64) + b''.join(
+            struct.pack('<HHB15x', index, 1201, 4) for index in (6, 7, 11))
+        bot.handle_event(*client._handle_packet(parse_packet(0xa4, gear)))
+        args = {'shop': 'Vincent', 'index': 6, 'count': 1}
+        bot._handle_result(self._text_result(
+            reply='', user_text='sell the knife in slot 6',
+            tool_calls=[ToolCall('sell', 'sell', args)]))
+        bot.handle_event('shop_choice', SimpleNamespace(npc_id=npc_id))
+        prices = struct.pack('<HH', 0xc7, 34) + b''.join(
+            struct.pack('<HII', index, 10, 10) for index in (11, 6, 7))
+        for _ in range(2):
+            bot.handle_event(*client._handle_packet(parse_packet(0xc7, prices)))
+        self.assertEqual(packets, [build_npc_click(npc_id), struct.pack('<HIB', 0xc5, npc_id, 1),
+                                   struct.pack('<HHHH', 0xc9, 8, 6, 1)])
+        self.assertFalse(bot._recent_events)
+        bot.handle_event('shop_sell_result', SimpleNamespace(fail=0))
+        self.assertIn('Sold 1 x ', bot._sale_record())
+
+    def test_indexed_sale_never_falls_back_to_another_slot(self):
+        for index in (2, True, 2.0, '2', None, 99):
+            with self.subTest(index=index):
+                bot, packets = self._open_shop('sell', 'sell one', distance=8,
+                                               index=index, count=1)
+                bot.client.inventory[3] = bot.client.inventory[2]
+                bot.client.inventory[2] = SimpleNamespace(name_id=777, amount=1, equipped=0)
+                bot.handle_event('shop_choice', SimpleNamespace(npc_id=110000001))
+                bot.handle_event('shop_sell_list', SimpleNamespace(
+                    items=[{'index': idx, 'price': 10} for idx in (2, 3)]))
+                self.assertFalse(any(p[:2] == b'\xc9\x00' for p in packets))
+        bot, packets = self._open_shop('sell', 'sell one', index=2, item='777', count=1)
+        bot.handle_event('shop_sell_list', SimpleNamespace(items=[{'index': 2, 'price': 10}]))
+        self.assertFalse(any(p[:2] == b'\xc9\x00' for p in packets))
 
     def test_purchase_timeout_never_retries(self):
         bot, packets = self._open_shop('buy', 'buy a Potion', item='Potion', count=1)

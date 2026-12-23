@@ -175,10 +175,12 @@ See `npc-config.example.json` for every option. Highlights:
 - Ask Inferious what's in storage, to put something away or to get it
   back. The model can open a chest or use an NPC's item storage menu.
   While storage is open it can inspect `inventory` and `storage`, then
-  `deposit` or `withdraw` by item name or type ID. It receives server
-  feedback before choosing the next transfer. `close_storage` returns
-  to the NPC if the dialogue continues. Equipped items and ambiguous
-  stacks are skipped. This needs a `tmw-mcp` checkout with storage support.
+  `deposit` or `withdraw` by item name, type ID or source slot. For
+  duplicate items, `index` selects an inventory slot for deposits and
+  a storage slot for withdrawals. It receives server feedback before
+  choosing the next transfer. `close_storage` returns to the NPC if the
+  dialogue continues. Equipped items and ambiguous stacks are skipped.
+  This needs a `tmw-mcp` checkout with storage support.
 - "Inferious, drop 2 Itens" or "drop all Itens" drops from a single
   unequipped stack on an explicit player order. Item type IDs work too.
   This puts items on the ground for anyone to take, not into a player's
@@ -207,6 +209,9 @@ See `npc-config.example.json` for every option. Highlights:
   The bot approaches the NPC and checks its current offer. Purchases cannot
   exceed `shop_max_purchase_gp` (default 500 per order) or the player's
   stated ceiling. Sales require a single matching, unequipped stack.
+  For example, ask "Inferious, sell the knife in slot 6 to the Waitress."
+  The `sell` tool opens the shop and can use `index` to select one copy.
+  If both `item` and `index` are given, they must match.
   Shops can be used across a counter within the server interaction range.
   Display names, compact names such as `DiamondPowder`, and numeric item
   IDs can select an offer. A player's suggestion to sell goes to the

@@ -25,13 +25,16 @@ def shop_spec(action):
         description = ('Read prices without trading. Use list=buy for goods the shop sells '
                        'or sell for inventory it will buy. Specify item to quote one item.')
     elif action == 'sell':
+        props['index'] = {'type': 'integer', 'minimum': 2, 'description':
+                          'Inventory slot from inventory. Use this to choose between identical items.'}
         props['count'] = {'oneOf': [{'type': 'integer', 'minimum': 1, 'maximum': 65535},
                                     {'type': 'string', 'enum': ['all']}]}
         props['min_unit_gp'] = {'type': 'integer', 'minimum': 0, 'description':
                                 'Optional minimum acceptable price per item, checked before selling.'}
-        required += ['item', 'count']
-        description = ('Sell only if you decide the sale makes sense. Call alone with the item '
-                       'you want to sell and a positive quantity or "all" for its whole stack. '
+        required.append('count')
+        description = ('Sell only if you decide the sale makes sense. Call alone with item or '
+                       'index and a positive count or "all" for that slot. If you give both, '
+                       'the item must match the slot. This tool opens the shop itself. '
                        'This commits the sale at the server price; browse first if price matters.')
     else:
         props['count'] = {'type': 'integer', 'minimum': 1, 'maximum': 65535}
@@ -83,10 +86,14 @@ class Shop:
             return f'{self.label}: no matching items on the {self.side} list.'
         if self.action == 'browse_shop':
             return f'{self.label} ({self.side}, gp each): ' + ', '.join(
-                f'{name}: {price}{sale_warning(item_id) if self.side == "sell" else ""}'
-                for name, price, _, item_id in offers[:12]) + (
+                (f'[slot {key}] {name}: {price}{sale_warning(item_id)}'
+                 if self.side == 'sell' else f'{name}: {price}')
+                for name, price, key, item_id in offers[:12]) + (
                     '; ask about a specific item for more.' if len(offers) > 12 else '.')
         if len(offers) != 1:
+            if self.side == 'sell':
+                slots = ', '.join(str(o[2]) for o in offers)
+                return f'{self.label}: multiple matches in slots {slots}. Choose one slot. No sale sent.'
             return f'{self.label}: ambiguous item or stack; no transaction sent.'
         name, price, key, self.item_id = offers[0]
         if self.side == 'sell' and price < self.min_unit_gp:
