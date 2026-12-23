@@ -617,7 +617,7 @@ class HandleResultTest(unittest.TestCase):
         receive(0xf2, 'HH', 1, 500)
         receive(0xaf, 'HH', 27, 2)
         job = self._storage_call(bot, 'storage')
-        self.assertIn('Deposited 2 x Iten.', job.messages[-1]['content'])
+        self.assertIn('Deposited 2 x Iten from inventory slot 27.', job.messages[-1]['content'])
         job = self._storage_call(bot, 'withdraw', item='727', count='all')
         self.assertIn('Storage 1/500: 2 x Iten', job.messages[-1]['content'])
         self.assertEqual(sent[-1], struct.pack('<HHI', 0xf5, 1, 2))
@@ -626,16 +626,16 @@ class HandleResultTest(unittest.TestCase):
         self.assertTrue(bot._jobs.empty())
         receive(0xf6, 'HI', 1, 2)
         job = self._storage_call(bot, 'close_storage')
-        self.assertIn('Withdrew 2 x Iten.', job.messages[-1]['content'])
+        self.assertIn('Withdrew 2 x Iten from storage slot 1.', job.messages[-1]['content'])
         self.assertEqual(sent[-1], b'\xf7\x00')
         receive(0xf8)
         report = bot._jobs.get_nowait()
         self.assertEqual(report.kind, 'storage_result')
-        self.assertIn('Withdrew 2 x Iten.', report.messages[-1]['content'])
+        self.assertIn('Withdrew 2 x Iten from storage slot 1.', report.messages[-1]['content'])
         self.assertFalse(bot.client.npc_dialog_open)
         self.assertIsNone(bot._dialog)
 
-    @patch('tmw_npc.storage.item_name', return_value='Knife')
+    @patch('tmw_npc.storage.item_name', side_effect={1201: 'Knife', 727: 'Iten'}.__getitem__)
     def test_storage_resolves_duplicate_gear_by_source_slot(self, _):
         bot, sent, receive = self._open_storage()
         receive(0xa4, 'HHHB15xHHB15x', 44, 6, 1201, 4, 7, 1201, 4)
@@ -644,7 +644,8 @@ class HandleResultTest(unittest.TestCase):
         job = self._storage_call(bot, 'deposit', item='Knife', count=1)
         self.assertIn('slot 1', job.messages[-1]['content'])
         self.assertIn('slot 2', job.messages[-1]['content'])
-        self._storage_call(bot, 'deposit', item='727', index=6, count=1)
+        job = self._storage_call(bot, 'deposit', item='727', index=6, count=1)
+        self.assertIn('Matches in slots 6, 7.', job.messages[-1]['content'])
         self._storage_call(bot, 'withdraw', index=True, count=1)
         bot.client.inventory[7].equipped = 1
         self._storage_call(bot, 'deposit', index=7, count=1)
@@ -975,7 +976,7 @@ class HandleResultTest(unittest.TestCase):
             self.assertEqual(struct.unpack_from('<HH', packets[-1], 4), (2, 7))
             self.assertFalse(bot._recent_events)
             bot.handle_event('shop_sell_result', SimpleNamespace(fail=0))
-            self.assertIn('Sold 7 x Diamond Powder for 70 gp at Lena.', bot._sale_record())
+            self.assertIn('Sold 7 x Diamond Powder from slot 2 for 70 gp at Lena.', bot._sale_record())
 
     def test_clear_sale_request_can_be_declined_without_a_retry(self):
         bot = self._bot()
@@ -1055,6 +1056,16 @@ class HandleResultTest(unittest.TestCase):
         self.assertFalse(bot._recent_events)
         bot.handle_event('shop_sell_result', SimpleNamespace(fail=0))
         self.assertIn('Sold 1 x ', bot._sale_record())
+        self.assertIn('from slot 6', bot._sale_record())
+
+    def test_numeric_item_does_not_silently_select_a_slot(self):
+        bot, packets = self._open_shop('sell', 'sell one', distance=8, item='6', count=1)
+        bot.client.inventory[6] = SimpleNamespace(name_id=1201, equipped=0, amount=1)
+        bot.handle_event('shop_choice', SimpleNamespace(npc_id=110000001))
+        with patch('tmw_npc.shops.item_name', return_value='Knife'):
+            bot.handle_event('shop_sell_list', SimpleNamespace(items=[{'index': 6, 'price': 25}]))
+        self.assertFalse(any(p[:2] == b'\xc9\x00' for p in packets))
+        self.assertIn('Slot 6 holds Knife (item ID 1201). No sale sent.', bot._recent_events[-1])
 
     def test_indexed_sale_never_falls_back_to_another_slot(self):
         for index in (2, True, 2.0, '2', None, 99):

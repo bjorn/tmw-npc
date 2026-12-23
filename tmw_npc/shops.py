@@ -81,7 +81,13 @@ class Shop:
                         and self.slots.get(idx) == slot.name_id):
                     offers.append((item_name(slot.name_id), row['price'], idx, slot.name_id))
         if self.item:
-            offers = [o for o in offers if matches_item(self.item, o[0], o[3])]
+            matches = [o for o in offers if matches_item(self.item, o[0], o[3])]
+            if self.action == 'sell' and not matches:
+                for name, _, index, item_id in offers:
+                    if self.item == str(index):
+                        return (f'I read {self.item} as an item ID. Slot {index} holds '
+                                f'{name} (item ID {item_id}). No sale sent.')
+            offers = matches
         if not offers:
             return f'{self.label}: no matching items on the {self.side} list.'
         if self.action == 'browse_shop':
@@ -103,7 +109,8 @@ class Shop:
         if type(self.count) is not int or not 1 <= self.count <= 65535:
             return 'Invalid stack quantity; no transaction sent.'
         total = price * self.count
-        self.quote = f'{self.count} x {name} for {total} gp at {self.label}'
+        source = f' from slot {key}' if self.side == 'sell' else ''
+        self.quote = f'{self.count} x {name}{source} for {total} gp at {self.label}'
         if self.side == 'buy' and (total > self.limit or total > client.player.zeny):
             return f'Not purchased: {self.quote} exceeds the spending limit or balance.'
         if self.side == 'sell' and client.inventory[key].amount < self.count:

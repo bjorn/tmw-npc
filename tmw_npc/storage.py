@@ -85,8 +85,11 @@ class StorageSession:
                    if (index is None or idx == index)
                    and (action == 'withdraw' or not i.equipped)
                    and (not selector or matches_item(selector, item_name(i.name_id), i.name_id))]
-        if len(matches) != 1:
-            raise ValueError('No unique matching stack. Check the source slots and pass index.')
+        if not matches:
+            raise ValueError('No matching stack. Check the source slot and item.')
+        if len(matches) > 1:
+            slots = ', '.join(str(idx) for idx, _ in matches)
+            raise ValueError(f'Matches in slots {slots}. Pass one source index.')
         index, item = matches[0]
         count = item.amount if args['count'] == 'all' else args['count']
         client.transfer_storage(index, count, withdraw=action == 'withdraw')
@@ -97,5 +100,7 @@ class StorageSession:
         verb = 'Deposited' if transfer.action == 'deposit' else 'Withdrew'
         if not confirmed:
             verb = f'Unconfirmed {transfer.action}, do not retry:'
-        self.results.append(f'{verb} {transfer.count} x {item_name(transfer.item_id)}.')
+        source = 'inventory' if transfer.action == 'deposit' else 'storage'
+        self.results.append(f'{verb} {transfer.count} x {item_name(transfer.item_id)} '
+                            f'from {source} slot {transfer.index}.')
         return self.results[-1]
