@@ -114,6 +114,8 @@ TOOL_USAGE_NOTE = (
     'NPC, use `npc` with its block ID. Your normal reply text only reaches '
     'players. Use `walk` with `name` to approach a visible player or NPC. '
     'If the player asks you to walk to them, use their character name. '
+    'For travel between maps or floors, check reachable_exits and call go_to_exit '
+    'once. You will see the new surroundings before choosing the next step. '
     'For item storage, first use npc on a chest or ask a banker to open item storage. '
     'Wait for the storage window before storage, deposit or withdraw. Close it when done.')
 

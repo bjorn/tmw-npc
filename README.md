@@ -200,9 +200,12 @@ See `npc-config.example.json` for every option. Highlights:
   have?" use the current full inventory, not the short prompt preview.
 - `reachable_exits` lists warp tiles reachable on the current map,
   with labels, destination maps, and arrival coordinates when the
-  installed game client and map data provide them;
-  `go_to_exit` walks to one without crossing another warp. These tools
-  require a tmw-mcp build that includes them; version 0.1.4 does not.
+  installed game client and map data provide them. `go_to_exit` walks
+  to one without crossing another warp. After the server confirms the
+  landing, Inferious can continue the trip using the exits reachable
+  from that tile, even on another floor of the same map. A new request,
+  a repeated landing or six warps ends the route. Both tools require
+  a tmw-mcp build that includes them. Version 0.1.4 lacks these tools.
 - `npc` opens dialog with a visible NPC during a direct reply. The bot
   also handles server-triggered dialog during requested walks. Each new
   menu or input prompt goes to the model privately. Next and Close

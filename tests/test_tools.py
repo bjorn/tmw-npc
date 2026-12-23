@@ -16,7 +16,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from tmw_mcp.commands import TOOL_SPECS
 from tmw_mcp.game import Being, GameClient, SP_ZENY
 from tmw_mcp.maps import CollisionMap
-from tmw_mcp.packets import (BeingRemove, ChangeMap, ChatMessage, InventoryAdd, InventoryRemove,
+from tmw_mcp.packets import (BeingNameResponse, BeingRemove, BeingSpawn, ChangeMap,
+                             ChatMessage, InventoryAdd, InventoryRemove,
                              NpcChoice, NpcClose, NpcMessage, NpcNext,
                              build_npc_click, build_npc_close,
                              build_npc_menu_choice, build_npc_next, parse_packet)
@@ -1346,6 +1347,170 @@ class HandleResultTest(unittest.TestCase):
         job = bot._jobs.get_nowait()
         self.assertEqual(job.messages[-1]['content'], 'You could not reach (1,0).')
         self.assertIsNone(job.tools)
+
+    def _begin_route(self, allow=None, extra_calls=()):
+        if not EXIT_TOOLS <= {s['name'] for s in TOOL_SPECS}:
+            self.skipTest('requires tmw-mcp with exit tools')
+        bot = self._bot(max_tool_calls=3)
+        bot.system_prompt = bot.persona_prompt
+        bot.cfg['tool_allow'] = allow
+        bot.tools = build_tool_specs(allow)
+        bot._generation = 5
+        client = bot.client = GameClient()
+        client.map_conn = SimpleNamespace(send_packet=lambda packet: None)
+        client.player.map_name = 'cove'
+        # Two disconnected floors on one map, each with its own exit.
+        cmap = CollisionMap('cove', 7, 1, [[True] * 3 + [False] + [True] * 3],
+                            [(2, 0, 1, 1), (6, 0, 1, 1)])
+        cmap.warp_destinations = [
+            SimpleNamespace(name='To Second Floor', map_id='cove', arrival=(4, 0)),
+            SimpleNamespace(name='To First Floor', map_id='town', arrival=(0, 0)),
+        ]
+        for module in ('tmw_mcp.maps', 'tmw_mcp.commands', 'tmw_npc.npc'):
+            mock = patch(module + '.load_collision', return_value=cmap)
+            mock.start()
+            self.addCleanup(mock.stop)
+        bot._handle_result(self._text_result(
+            user_text='Walk down two floors and go to (1, 0)', reply='',
+            tools=bot.tools, generation=bot._generation,
+            tool_calls=[ToolCall('go', 'go_to_exit', {'x': 2, 'y': 0}), *extra_calls]))
+        self.assertEqual(client._path_goal, (2, 0))
+        return bot
+
+    def _land(self, bot, map_name='cove', x=4, packets=()):
+        client = bot.client
+        bot.handle_event(*client._handle_packet(ChangeMap(map_name, x, 0)))
+        bot._dispatch_walk_result()
+        self.assertTrue(bot._jobs.empty())
+        for packet in packets:
+            bot.handle_event(*client._handle_packet(packet))
+        with patch('tmw_npc.npc.time.monotonic', return_value=bot._walk_turn.deadline):
+            bot._dispatch_walk_result()
+
+    def _route_reply(self, bot, job, *calls, **kwargs):
+        bot._handle_result(self._text_result(
+            kind=job.kind, walk_id=job.walk_id, user_text=job.user_text,
+            tools=job.tools, generation=job.generation, reply='',
+            tool_calls=list(calls), **kwargs))
+
+    @unittest.skipUnless(EXIT_TOOLS <= {s['name'] for s in TOOL_SPECS},
+                         'requires tmw-mcp with exit tools')
+    def test_walk_can_inspect_exits_before_moving(self):
+        bot = self._bot()
+        with patch('tmw_mcp.commands.load_collision', return_value=CollisionMap(
+                'cove', 52, 51, [[True] * 52 for _ in range(51)], [(51, 50, 1, 1)])):
+            bot._handle_result(self._text_result(
+                reply='', user_text='Walk to the first floor',
+                tool_calls=[ToolCall('exits', 'reachable_exits', {})]))
+        job = bot._jobs.get_nowait()
+        self.assertEqual(job.rounds, 1)
+        self.assertIn('(51, 50)', job.messages[-2]['content'])
+
+    def test_route_waits_between_steps_and_new_request_cancels_the_path(self):
+        bot = self._begin_route(extra_calls=[
+            ToolCall('again', 'walk', {'x': 1, 'y': 0}),
+            ToolCall('exits', 'reachable_exits', {}),
+        ])
+        self.assertTrue(bot._jobs.empty())
+        bot._queue_text('w:Alice', 'whisper', 'Alice', 'stop')
+        self.assertIsNone(bot._walk_turn)
+        self.assertIsNone(bot.client._path_goal)
+
+    def test_route_waits_for_server_then_uses_exits_at_each_landing(self):
+        bot = self._begin_route()
+        client = bot.client
+        client._walk_response_received = True
+        client._walk_arrival = 0
+        client._advance_path()
+        bot._dispatch_walk_result()
+        self.assertTrue(bot._jobs.empty())
+        self._land(bot)
+        first = bot._jobs.get_nowait()
+        self.assertEqual(first.generation, 5)
+        view = first.messages[-1]['content']
+        self.assertIn('Walk down two floors', view)
+        self.assertIn('To Second Floor (2, 0) led to cove at (4, 0)', view)
+        self.assertIn('(6, 0): 2 steps', view)
+        self.assertNotIn('(2, 0): 2 steps', view)
+        self.assertEqual({t['function']['name'] for t in first.tools},
+                         {'go_to_exit', 'walk', 'npc'})
+        self._route_reply(bot, first, ToolCall('exit', 'go_to_exit', {'x': 6, 'y': 0}))
+        self.assertEqual(client._path_goal, (6, 0))
+        self._land(bot, 'town', 0)
+        second = bot._jobs.get_nowait()
+        self.assertIn('To Second Floor', second.messages[-1]['content'])
+        self.assertIn('To First Floor', second.messages[-1]['content'])
+        self.assertIn('town at (0, 0)', second.messages[-1]['content'])
+        self.assertEqual(second.user_text, first.user_text)
+        self._route_reply(bot, second, ToolCall('walk', 'walk', {'x': 1, 'y': 0}))
+        self.assertEqual(client._path_goal, (1, 0))
+        client._walk_response_received = True
+        client._walk_arrival = 0
+        client._advance_path()
+        bot._dispatch_walk_result()
+        final = bot._jobs.get_nowait()
+        self.assertEqual([t['function']['name'] for t in final.tools], ['npc'])
+
+    def test_route_ends_on_unconfirmed_warp_or_repeated_landing(self):
+        bot = self._begin_route()
+        bot.client._walk_response_received = True
+        bot.client._walk_arrival = 0
+        bot.client._advance_path()
+        bot._dispatch_walk_result()
+        with patch('tmw_npc.npc.time.monotonic', return_value=bot._walk_turn.deadline):
+            bot._dispatch_walk_result()
+        job = bot._jobs.get_nowait()
+        self.assertIsNone(job.tools)
+        self.assertIn('No warp confirmed', job.messages[-1]['content'])
+        bot = self._begin_route()
+        self._land(bot)
+        self._route_reply(bot, bot._jobs.get_nowait(), ToolCall('go', 'go_to_exit', {'x': 6, 'y': 0}))
+        self._land(bot)
+        self.assertTrue(bot._jobs.empty())
+        self.assertIsNone(bot._walk_turn)
+        self.assertIsNone(bot.client._path_goal)
+
+    def test_route_rejects_stale_unoffered_or_batched_steps(self):
+        step = ToolCall('exit', 'go_to_exit', {'x': 6, 'y': 0})
+        for case in ('stale', 'disabled', 'multiple', 'timeout'):
+            with self.subTest(case=case):
+                bot = self._begin_route(['go_to_exit'] if case == 'disabled' else None)
+                self._land(bot)
+                job = bot._jobs.get_nowait()
+                if case == 'disabled':
+                    self.assertIsNone(job.tools)
+                if case == 'stale':
+                    bot._queue_text('w:Alice', 'whisper', 'Alice', 'stop')
+                with patch.object(bot.client, 'whisper') as whisper:
+                    if case == 'timeout':
+                        self._route_reply(bot, job, error='timeout')
+                        self.assertIn('cove at (4, 0)', whisper.call_args.args[1])
+                    else:
+                        self._route_reply(bot, job, *([step, step] if case == 'multiple' else [step]))
+                self.assertIsNone(bot._walk_turn)
+                self.assertIsNone(bot.client._path_goal)
+
+    def test_route_stops_at_warp_limit(self):
+        bot = self._begin_route()
+        with patch('tmw_npc.npc.MAX_ROUTE_WARPS', 1), patch.object(bot.client, 'whisper') as whisper:
+            self._land(bot)
+        self.assertTrue(bot._jobs.empty())
+        self.assertIsNone(bot._walk_turn)
+        self.assertIn('cove at (4, 0)', whisper.call_args.args[1])
+
+    def test_route_resolves_new_npcs_before_deciding_where_to_go(self):
+        bot = self._begin_route()
+        npc_id = 110000001
+        bot._walk_turn.request.user_text = 'Go downstairs and talk to Doug'
+        with patch.object(bot.client, 'request_name') as request:
+            self._land(bot, packets=[BeingSpawn(npc_id, species=100, x=5),
+                                     BeingNameResponse(npc_id, 'Doug')])
+        request.assert_called_once_with(npc_id)
+        job = bot._jobs.get_nowait()
+        self.assertIn('Doug (#110000001) at (5, 0)', job.messages[-1]['content'])
+        self._route_reply(bot, job, ToolCall('talk', 'npc', {'npc_id': npc_id}))
+        self.assertEqual(bot._dialog.npc_id, npc_id)
+        self.assertIsNone(bot._walk_turn)
 
     def test_batched_npc_click_waits_for_arrival_without_retry(self):
         bot = self._bot()

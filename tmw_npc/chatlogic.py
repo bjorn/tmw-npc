@@ -25,7 +25,8 @@ MAX_REPLY_LINES = 4
 _ACTION_VERBS = {
     'attack': ('attack', 'hunt'), 'kill': ('attack', 'hunt'),
     'hunt': ('hunt', 'attack'), 'stop hunting': ('stop_attack',),
-    'walk': ('walk', 'go_to_exit'), 'follow': ('follow',), 'equip': ('equip',), 'drink': ('use',),
+    'walk': ('walk', 'go_to_exit', 'reachable_exits'), 'follow': ('follow',),
+    'equip': ('equip',), 'drink': ('use',),
     'pick up': ('pickup',), 'sit': ('sit',), 'stand': ('stand',),
     'buy': ('buy', 'browse_shop'),
 }

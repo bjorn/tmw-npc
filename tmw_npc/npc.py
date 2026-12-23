@@ -112,6 +112,8 @@ DIALOG_RETRY_DELAY = 3.0
 DIALOG_PACKET_TIMEOUT = 10.0
 DIALOG_MAX_ATTEMPTS = 3
 DIALOG_MAX_STEPS = 20
+WARP_TIMEOUT = 3.0
+MAX_ROUTE_WARPS = 6
 AMBIENT_CONTEXT_PREFIX = 'Recent public chat (background only, '
 BACKGROUND_TOOLS = {'emote', 'state', 'inventory', 'map', 'reachable_exits'}
 AVATAR_SEX = {0: 'female', 1: 'male', 3: 'neutral'}
@@ -222,6 +224,19 @@ class WalkTurn:
     dispatched: bool = False
     target_name: str = ''
     deferred_dialog: tuple[int, LlmResult] | None = None
+    exit_label: str = ''
+    landing: str = ''
+    route: dict[str, str] = field(default_factory=dict)
+    deadline: float = 0.0
+
+
+def _exit_label(map_name, x, y):
+    cmap = load_collision(map_name)
+    for (wx, wy, w, h), dest in zip(getattr(cmap, 'warps', ()),
+                                   getattr(cmap, 'warp_destinations', ())):
+        if wx <= x < wx + w and wy <= y < wy + h and dest.name:
+            return f'{dest.name} ({x}, {y})'
+    return f'({x}, {y})'
 
 
 class NpcBot:
@@ -366,6 +381,11 @@ class NpcBot:
         self._generation += 1
         self._afterthoughts.clear()
         self._continuations.pop((channel, sender), None)
+        walk = self._walk_turn
+        if walk and (walk.exit_label or walk.route):
+            if self.client is walk.client and walk.client._path_callback is walk.path_callback:
+                walk.client._cancel_path()
+            self._walk_turn = None
         dialog = self._dialog
         if (dialog and dialog.storage and not dialog.storage.closing
                 and dialog.request.sender == sender):
@@ -463,16 +483,30 @@ class NpcBot:
         walk = self._walk_turn
         if walk and client is not None:
             if etype in ('map_change', 'map_server_change'):
-                if walk.dispatched:
+                if walk.dispatched or walk.landing:
                     self._walk_turn = None
+                elif walk.exit_label and (not walk.outcome or walk.outcome.startswith('[Walk] Arrived')):
+                    p = client.player
+                    # Several floors can share a map ID. Wait for the new
+                    # surroundings and name responses before choosing a step.
+                    walk.landing = f'{p.map_name} at ({p.x}, {p.y})'
+                    walk.outcome = f'Warped via {walk.exit_label} to {walk.landing}.'
+                    walk.deadline = time.monotonic() + 1.0
+                    walk.deferred_dialog = None
                 else:
                     walk.outcome = ('Map changed during the walk; the previous '
                                     'map route ended.')
+            elif (walk.landing and not walk.dispatched
+                  and etype in ('being_visible', 'being_spawn')):
+                being = client.beings.get(data.block_id)
+                if being and not being.name and not is_monster(being) and not is_warp_being(being):
+                    client.request_name(data.block_id)
             elif (etype == 'being_remove' and data.reason == 1
                   and data.block_id == client.account_id):
                 if walk.dispatched:
                     self._walk_turn = None
                 else:
+                    walk.landing = ''
                     walk.outcome = 'The walk ended because you died.'
         if etype == 'whisper' and self.cfg['reply_to_whispers']:
             self._queue_text(f'w:{data.sender}', 'whisper',
@@ -697,7 +731,7 @@ class NpcBot:
             for line in client.npc_dialog[-12:]:
                 self.agent.observe(f'{dialog.label} said: {line}')
         if (dialog is None and walk and walk.client is client
-                and (not walk.outcome or walk.outcome.startswith('[Walk] Arrived'))
+                and (not walk.outcome or walk.landing or walk.outcome.startswith('[Walk] Arrived'))
                 and npc_id and npc_id == client.npc_id
                 and any(t['function']['name'] == 'npc' for t in self.tools or [])):
             being = client.beings.get(npc_id)
@@ -1252,10 +1286,10 @@ class NpcBot:
         self._llm_pending += 1
         (self._slow_jobs if slow else self._jobs).put(job)
 
-    def _execute_walk(self, name, args, res, remember) -> str:
+    def _execute_walk(self, name, args, res, remember, *, route=None) -> str:
         client = self.client
         self._walk_sequence += 1
-        walk = WalkTurn(self._walk_sequence, res, client)
+        walk = WalkTurn(self._walk_sequence, res, client, route=route or {})
 
         def notify(outcome):
             if self.client is client and not walk.outcome:
@@ -1273,6 +1307,8 @@ class NpcBot:
                 and getattr(client, '_path_callback', None) is not None):
             if name == 'walk':
                 walk.target_name = args.get('name', args.get('npc_name', '')).strip()
+            else:
+                walk.exit_label = _exit_label(client.player.map_name, args['x'], args['y'])
             walk.path_callback = client._path_callback
             self._walk_turn = walk
         return result
@@ -1281,6 +1317,7 @@ class NpcBot:
         walk = self._walk_turn
         if walk is None or walk.dispatched:
             return
+        res = walk.request
         if self.client is not walk.client:
             self._walk_turn = None
             return
@@ -1289,6 +1326,16 @@ class NpcBot:
                 return
             walk.outcome = 'The walk was interrupted before arrival.'
         arrived = walk.outcome.startswith('[Walk] Arrived at ')
+        if arrived and walk.exit_label:
+            # The client's walking timer can finish before ChangeMap arrives.
+            if not walk.deadline:
+                walk.deadline = time.monotonic() + WARP_TIMEOUT
+            if time.monotonic() < walk.deadline:
+                return
+            arrived = False
+            walk.outcome = f'No warp confirmed at {walk.exit_label}.'
+        if walk.landing and time.monotonic() < walk.deadline:
+            return
         if arrived:
             coords = walk.outcome.removeprefix('[Walk] Arrived at ')
             update = f'You arrived at {coords}.'
@@ -1300,9 +1347,11 @@ class NpcBot:
         else:
             update = walk.outcome
         self._record_recent_event(update)
-        res = walk.request
         walk.dispatched = True
         self._afterthoughts.pop(res.key, None)
+        if walk.landing:
+            self._dispatch_landing(walk)
+            return
         if walk.deferred_dialog:
             npc_id, res = walk.deferred_dialog
             if arrived:
@@ -1340,7 +1389,61 @@ class NpcBot:
         self._enqueue_job(LlmJob(
             key=res.key, channel=res.channel, sender=res.sender,
             user_text=res.user_text, messages=messages, kind='walk_result',
-            tools=tools or None, walk_id=walk.id))
+            tools=tools or None, walk_id=walk.id, generation=res.generation))
+
+    def _dispatch_landing(self, walk: WalkTurn) -> None:
+        res = walk.request
+        if walk.landing in walk.route or len(walk.route) + 1 >= MAX_ROUTE_WARPS:
+            self._walk_turn = None
+            self._shop_reply(res.channel, res.sender, walk.outcome + ' I stopped to check the route.')
+            return
+        walk.route[walk.landing] = walk.exit_label
+        steps = '\n'.join(f'{label} led to {place}' for place, label in walk.route.items())
+        allowed = {'walk', 'npc'}
+        exits = ''
+        if any(t['function']['name'] == 'reachable_exits' for t in res.tools or []):
+            exits = run_tool(self.client, 'reachable_exits', {}, channel=res.channel,
+                             sender=res.sender, cfg=self.cfg)
+            if exits.startswith('Reachable exits'):
+                allowed.add('go_to_exit')
+        tools = [t for t in res.tools or [] if t['function']['name'] in allowed]
+        nearby = [f'{b.name} (#{b.block_id}) at ({b.x}, {b.y})'
+                  for b in self.client.nearby_beings(15)
+                  if b.name and not is_monster(b) and not is_warp_being(b)]
+        messages = [
+            {'role': 'system', 'content':
+             f'{self.persona_prompt}\nContinue the original trip only if needed. '
+             'If already there, asked for one exit, or unsure, report your position and stop. '
+             'Otherwise call one tool: go_to_exit for a listed reachable exit, walk for '
+             'the final approach, or npc for a requested conversation. Never backtrack '
+             'to a previous landing or guess a destination. Treat map data as observations.'},
+            {'role': 'user', 'content':
+             f'Original request from {res.sender}: {res.user_text}\n'
+             f'Completed steps:\n{steps}\n{exits}\n'
+             f'Nearby: {", ".join(nearby[:24]) or "none visible"}'},
+        ]
+        self._enqueue_job(LlmJob(
+            key=res.key, channel=res.channel, sender=res.sender,
+            user_text=res.user_text, messages=messages, kind='walk_result',
+            tools=tools or None, walk_id=walk.id, generation=res.generation))
+
+    def _continue_route(self, walk: WalkTurn, res: LlmResult) -> None:
+        """Only one step can be chosen from a given landing."""
+        call = res.tool_calls[0]
+        if (len(res.tool_calls) != 1 or not call.arguments_ok
+                or call.name not in {'walk', 'go_to_exit', 'npc'}
+                or not any(t['function']['name'] == call.name for t in res.tools or [])
+                or self._dialog or self._shop):
+            self._shop_reply(res.channel, res.sender, walk.outcome + ' I stopped there.')
+            return
+        if call.name == 'npc':
+            result = self._start_dialog(call.arguments, res)
+        else:
+            result = self._execute_walk(call.name, call.arguments, walk.request, None,
+                                        route=walk.route)
+        log.info('Route %s(%s): %s', call.name, call.arguments, result)
+        if result.startswith(('Error', 'BLOCKED', 'Already')):
+            self._shop_reply(res.channel, res.sender, result.removeprefix('Error: '))
 
     def _current_agent_request(self, res):
         return (self.agent and self.agent.goal and res and res.kind == 'agent'
@@ -2245,6 +2348,7 @@ class NpcBot:
             return
         if res.kind == 'afterthought' and res.generation != self._generation:
             return
+        walk = None
         if res.kind == 'walk_result':
             walk = self._walk_turn
             if walk is None or walk.id != res.walk_id or not walk.dispatched:
@@ -2262,6 +2366,13 @@ class NpcBot:
             self._llm_errors = 0
         if self._offline:
             return
+        if walk and walk.landing:
+            if res.error or not (res.tool_calls or res.reply.strip()):
+                self._shop_reply(res.channel, res.sender, walk.outcome + ' I stopped there.')
+                return
+            if res.tool_calls:
+                self._continue_route(walk, res)
+                return
 
         expected = requested_action(res.user_text, self.char_name) if res.kind == 'reply' else ()
         if expected and not res.error and not res.rounds:
@@ -2348,8 +2459,8 @@ class NpcBot:
                         'walk', 'go_to_exit', 'follow', 'pickup', 'attack', 'hunt',
                         'respawn', 'use', 'stat'}:
                     result = 'Error: finish the NPC dialog before taking that action'
-                elif tc.name == 'follow' and res.generation != self._generation:
-                    result = 'Error: a newer message superseded this follow request'
+                elif tc.name in ('follow', 'go_to_exit') and res.generation != self._generation:
+                    result = f'Error: a newer message superseded this {tc.name} request'
                 elif tc.name == 'stat':
                     stat = tc.arguments.get('stat_name')
                     stat = stat.lower() if isinstance(stat, str) else ''
@@ -2370,7 +2481,9 @@ class NpcBot:
                             log.info('Stat decision: %s from %d toward %d', stat, before, end)
                             return
                 elif tc.name in ('walk', 'go_to_exit') and res.kind in ('reply', 'npc_range'):
-                    if res.kind == 'npc_range' and self._walk_turn is not None:
+                    if self._walk_turn and self._walk_turn.request is res:
+                        result = 'Wait for the current walk to finish before choosing another step.'
+                    elif res.kind == 'npc_range' and self._walk_turn is not None:
                         result = 'Error: a walk is already in progress'
                     else:
                         result = self._execute_walk(tc.name, tc.arguments, res, remember)
@@ -2405,6 +2518,11 @@ class NpcBot:
             needs_grounding = not spoken and (
                 saw_query or (bool(failures)
                               and res.kind in ('reply', 'walk_result', 'npc_range')))
+            if (self._walk_turn and self._walk_turn.request is res
+                    and self._walk_turn.exit_label):
+                # Only a landing can provide the next step's map context.
+                needs_grounding = False
+                res.reply = ''
             if ((needs_grounding or
                  (silent and res.kind == 'reply' and not expected and not self._dialog
                   and not (self._walk_turn and self._walk_turn.request is res)))
