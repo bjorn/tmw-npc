@@ -443,19 +443,7 @@ class HandleResultTest(unittest.TestCase):
 
     def _bot(self, max_tool_calls=2):
         bot = NpcBot.__new__(NpcBot)
-        bot.cfg = {
-            'max_tool_calls': max_tool_calls,
-            'tool_rounds': 1,
-            'max_reply_chars': 200,
-            'history_length': 8,
-            'address_in_public': True,
-            'reply_to_mentions': True,
-            'afterthought_delay': 20.0,
-            'reply_retries': 1,
-            'llm_fail_threshold': 3,
-            'llm_probe_interval': 300.0,
-            'chime_interval': 120.0,
-        }
+        bot.cfg = {**DEFAULTS, 'max_tool_calls': max_tool_calls}
         bot.char_name = 'Npc'
         bot.memory = None
         bot.password = None
@@ -484,6 +472,8 @@ class HandleResultTest(unittest.TestCase):
         bot._ambient_seen = 0
         bot._chime_at = 0.0
         bot._afterthoughts = {}
+        bot._continuations = {}
+        bot.rate = RateLimiter()
         bot._generation = 0
         bot.persona_prompt = 'You are Npc.'
         bot._jobs = queue.Queue()
@@ -802,8 +792,7 @@ class HandleResultTest(unittest.TestCase):
 
     def test_follow_tracks_requester_through_warp_until_stopped(self):
         bot, client, packets, _ = self._planning_bot()
-        bot.cfg = {**DEFAULTS, **bot.cfg, 'debounce_seconds': 0}
-        bot.rate = RateLimiter()
+        bot.cfg['debounce_seconds'] = 0
         bot.home = (0, 0)
         bot.next_wander_at = 0
         client.beings[123] = Being(123, 'Alice', x=6, y=0)
@@ -1877,6 +1866,8 @@ class HandleResultTest(unittest.TestCase):
 
     def test_public_reply_budget_matches_prompt_and_wire_message(self):
         bot = self._bot()
+        now = 0
+        bot.rate = RateLimiter(min_interval=5, clock=lambda: now)
         bot.cfg['max_reply_chars'] = 24
         bot.cfg['address_in_public'] = True
         self.assertIn('at most 17 UTF-8 bytes', bot._prompt_context('Alice'))
@@ -1884,9 +1875,58 @@ class HandleResultTest(unittest.TestCase):
                       bot._prompt_context('Alice', 'whisper'))
         with self.assertLogs('tmw_npc', 'INFO') as logs:
             bot._handle_result(self._text_result(
-                channel='public', reply='Caf\u00e9 first, then the other exits.'))
-        self.assertEqual(bot.client.calls, [('say', 'Alice: Caf\u00e9 first,...')])
+                channel='public', key='p:Alice', reply='Caf\u00e9 first, then the other exits.'))
+        bot._dispatch_continuations()
+        self.assertEqual(bot.client.calls, [('say', 'Alice: Caf\u00e9 first, then')])
         self.assertTrue(any('17-byte body budget' in line for line in logs.output))
+        self.assertNotIn('other exits', str(bot.histories))
+        now = 5
+        bot._dispatch_continuations()
+        self.assertEqual(bot.client.calls[-1], ('say', 'Alice: the other exits.'))
+        self.assertIn('the other exits.', bot.histories['p:Alice'][-1]['content'])
+        self.assertFalse(bot._continuations)
+
+    def test_explicit_multiline_reply_needs_no_more_model_turns(self):
+        bot = self._bot()
+        bot.rate = RateLimiter(min_interval=0)
+        bot.llm_slow = object()
+        bot._handle_result(self._text_result(reply='Part one.\n\nPart two.\nPart three.'))
+        bot._queue_text('p:Bob', 'public', 'Bob', 'hi')
+        bot._dispatch_continuations()
+        bot._dispatch_continuations()
+        bot._dispatch_continuations()
+        self.assertEqual(bot.client.calls, [
+            ('whisper', 'Alice', 'Part one.'), ('whisper', 'Alice', 'Part two.'),
+            ('whisper', 'Alice', 'Part three.')])
+        self.assertTrue(bot._jobs.empty() and bot._slow_jobs.empty())
+        self.assertFalse(bot._afterthoughts)
+
+    def test_superseded_or_unsafe_reply_has_no_pending_parts(self):
+        bot = self._bot()
+        bot.rate = RateLimiter(min_interval=0)
+        bot._handle_result(self._text_result(reply='One\nTwo'))
+        bot._queue_text('w:Alice', 'whisper', 'Alice', 'changed my mind')
+        bot._dispatch_continuations()
+        bot.password = 'secret'
+        for reply in ('First\nsecret', 'First\n@command', 'First\n/trade'):
+            bot._handle_result(self._text_result(reply=reply))
+            bot._dispatch_continuations()
+        self.assertEqual(bot.client.calls, [('whisper', 'Alice', 'One')])
+        self.assertFalse(bot._continuations)
+
+    def test_expired_reply_and_failed_send_discard_the_tail(self):
+        for expired in (False, True):
+            with self.subTest(expired=expired):
+                bot = self._bot()
+                bot.rate = RateLimiter(min_interval=0)
+                bot._handle_result(self._text_result(reply='One\nTwo\nThree'))
+                if expired:
+                    bot.cfg['max_queue_seconds'] = -1
+                with patch.object(bot.client, 'whisper', side_effect=ConnectionError) as send:
+                    bot._dispatch_continuations()
+                    self.assertEqual(send.call_count, 0 if expired else 1)
+                self.assertFalse(bot._continuations)
+                self.assertEqual(bot.histories['w:Alice'][-1]['content'], 'One')
 
     def test_combat_summary_posts_only_after_interval_and_cannot_stop_hunt(self):
         bot = self._bot()

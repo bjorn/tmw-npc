@@ -21,6 +21,10 @@ beyond the Python standard library.
   burst becomes a single LLM request.
 - A global minimum interval and a per-sender cooldown keep the bot
   from spamming; messages stuck in the queue too long are dropped.
+- A direct answer can span up to four chat lines. Explicit line breaks
+  and long answers are sent in order at the global chat interval, with
+  the addressing prefix counted in each line's UTF-8 byte budget.
+  New input in that conversation cancels any unsent lines.
 - A short per-sender history is kept so follow-up questions have
   context.
 - Chat prompts show current server-reported load and free capacity. With a

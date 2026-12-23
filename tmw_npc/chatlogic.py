@@ -19,6 +19,8 @@ DEFAULT_SYSTEM_PROMPT = (
 # feed but should never trigger a reply.
 BUILTIN_IGNORED_SENDERS = {'server', 'gm'}
 
+MAX_REPLY_LINES = 4
+
 # Only match explicit directives, not questions about game mechanics.
 _ACTION_VERBS = {
     'attack': ('attack', 'hunt'), 'kill': ('attack', 'hunt'),
@@ -101,11 +103,11 @@ def reply_budget(cfg: dict, channel: str, sender: str) -> int:
 
 
 def clean_reply(text: str, max_chars: int | None,
-                char_name: str = '') -> str:
-    """Make raw LLM output safe to send as one chat line.
+                char_name: str = '', *, keep_lines: bool = False) -> str:
+    """Clean raw LLM output before sending it to game chat.
 
-    Strips surrounding quotes, a echoed ``OwnName:`` prefix, collapses
-    newlines and whitespace, and fits the UTF-8 byte budget if given.
+    Preserve explicit line breaks only for replies that will be queued
+    and budgeted one line at a time.
     """
     text = text.strip()
     # Remove one layer of wrapping quotes some models add.
@@ -120,12 +122,28 @@ def clean_reply(text: str, max_chars: int | None,
     # Asterisk actions (*sits down*) claim things that did not happen;
     # real actions go through tools.
     text = re.sub(r'\*[^*\n]*\*', '', text)
-    text = ' '.join(text.split())
+    if keep_lines:
+        text = '\n'.join(' '.join(line.split()) for line in text.splitlines() if line.strip())
+    else:
+        text = ' '.join(text.split())
     if _COMMAND_TEXT.search(text):
         return ''
     if max_chars is not None:
         text = fit_reply(text, max_chars)
     return text
+
+
+def _line_prefix(text: str, budget: int) -> str:
+    """Take a UTF-8 prefix, preferring a word boundary when possible."""
+    encoded = text.encode('utf-8')
+    if len(encoded) <= budget:
+        return text
+    head = encoded[:budget].decode('utf-8', errors='ignore')
+    if not text[len(head):].startswith(' ') and not head.endswith(' '):
+        whole_words, sep, _ = head.rpartition(' ')
+        if sep:
+            head = whole_words
+    return head.rstrip()
 
 
 def fit_reply(text: str, budget: int) -> str:
@@ -134,12 +152,28 @@ def fit_reply(text: str, budget: int) -> str:
         return text
     if budget <= 3:
         return encoded[:budget].decode('utf-8', errors='ignore').rstrip()
-    head = encoded[:budget - 3].decode('utf-8', errors='ignore')
-    if not text[len(head):].startswith(' ') and not head.endswith(' '):
-        whole_words, sep, _ = head.rpartition(' ')
-        if sep:
-            head = whole_words
-    return head.rstrip() + '...'
+    return _line_prefix(text, budget - 3) + '...'
+
+
+def reply_lines(text: str, budget: int) -> list[str]:
+    """Split a cleaned reply into a bounded sequence of game chat packets."""
+    lines = []
+    text = text.strip()
+    for number in range(MAX_REPLY_LINES):
+        if number == MAX_REPLY_LINES - 1:
+            line = fit_reply(' '.join(text.split()), budget)
+        else:
+            line = _line_prefix(text.partition('\n')[0], budget)
+        if not line:
+            break
+        # A command in the middle of prose can become executable at a line break.
+        if line.startswith(('@', '/')) or re.match(r'#[a-z]', line, re.I):
+            return []
+        lines.append(line)
+        text = text[len(line):].lstrip()
+        if not text:
+            break
+    return lines
 
 
 # Pseudo-tool syntax a model sometimes writes into reply text instead

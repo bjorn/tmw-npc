@@ -21,6 +21,7 @@ from tmw_npc.chatlogic import (
     build_system_prompt,
     clean_reply,
     parse_pseudo_actions,
+    reply_lines,
     salvage_args,
     split_chat_message,
     trim_history,
@@ -246,6 +247,15 @@ class ChatLogicTest(unittest.TestCase):
 
 
 class CleanReplyTest(unittest.TestCase):
+    def test_chat_lines_respect_utf8_and_bound_long_replies(self):
+        self.assertEqual(reply_lines('A café in town', 7), ['A café', 'in town'])
+        self.assertEqual(reply_lines('éééééé', 5), ['éé', 'éé', 'éé'])
+        self.assertEqual(reply_lines('one\ntwo\nthree\nfour\nfive', 12),
+                         ['one', 'two', 'three', 'four five'])
+        self.assertEqual(reply_lines('x' * 200, 8), ['xxxxxxxx'] * 3 + ['xxxxx...'])
+        self.assertEqual(reply_lines('hello', 0), [])
+        self.assertEqual(reply_lines('hello @command', 7), [])
+
     def test_command_text_is_not_game_speech(self):
         for line in ('Talking now. npc(110006735)', 'npc {"npc_id": 42}',
                      'npc npc_id=110006735', '/say /trade Iziron'):
