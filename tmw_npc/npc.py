@@ -392,11 +392,18 @@ class NpcBot:
             # Don't carry out a queued decision after the requester changes the goal.
             self._close_storage(dialog, 'New player input interrupted the storage session.')
         directive = self._directive(text)
-        if (directive in ('stop following', 'stop following me', 'unfollow')
-                and self.client and self.client._follow_target_name.casefold() == sender.casefold()):
-            stop_follow(self.client)
-            self._shop_reply(channel, sender, 'I stopped following you.')
-            return
+        if directive in ('stop following', 'stop following me', 'unfollow'):
+            queued = [k for k, p in self.pending.items() if p.sender == sender
+                      and self._directive('\n'.join(p.texts)) == 'follow me']
+            for k in queued:
+                del self.pending[k]
+            if self.client and self.client._follow_target_name.casefold() == sender.casefold():
+                stop_follow(self.client)
+                self._shop_reply(channel, sender, 'I stopped following you.')
+                return
+            if queued:
+                self._shop_reply(channel, sender, "I won't follow you.")
+                return
         if self._pending_stat and directive in ('cancel stats', 'stop stats') and (
                 sender, channel) == (self._pending_stat.sender, self._pending_stat.channel):
             self._pending_stat.target = 0
@@ -481,6 +488,15 @@ class NpcBot:
             if self.agent and self.agent.goal:
                 self._agent_game_event(etype, data)
         walk = self._walk_turn
+        if (client and etype == 'stop' and data.block_id == client.account_id
+                and client._path_goal is None):
+            # A server correction supersedes the destination of a direct step.
+            client._cancel_path()
+        if (client and etype in ('being_visible', 'being_spawn')
+                and (client._follow_target_name or walk and walk.landing and not walk.dispatched)):
+            being = client.beings.get(data.block_id)
+            if being and not being.name and not is_monster(being) and not is_warp_being(being):
+                client.request_name(data.block_id)
         if walk and client is not None:
             if etype in ('map_change', 'map_server_change'):
                 if walk.dispatched or walk.landing:
@@ -496,11 +512,6 @@ class NpcBot:
                 else:
                     walk.outcome = ('Map changed during the walk; the previous '
                                     'map route ended.')
-            elif (walk.landing and not walk.dispatched
-                  and etype in ('being_visible', 'being_spawn')):
-                being = client.beings.get(data.block_id)
-                if being and not being.name and not is_monster(being) and not is_warp_being(being):
-                    client.request_name(data.block_id)
             elif (etype == 'being_remove' and data.reason == 1
                   and data.block_id == client.account_id):
                 if walk.dispatched:
@@ -2827,6 +2838,10 @@ class NpcBot:
                 except Exception as e:
                     log.error('Event handler error: %s', e, exc_info=True)
 
+            # A follow step may still be in flight when following stops.
+            # No path or automatic behavior will finish that step for us.
+            if client._path_goal is None and client._walk_dest is not None:
+                client._snap_walk_position()
             self._check_stat_result()
             if self._pending_drop and time.monotonic() >= self._pending_drop.deadline:
                 self._finish_drop('Drop outcome unconfirmed. I will not resend the request.')

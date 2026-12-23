@@ -18,7 +18,8 @@ from tmw_mcp.game import Being, GameClient, SP_ZENY
 from tmw_mcp.maps import CollisionMap
 from tmw_mcp.packets import (BeingNameResponse, BeingRemove, BeingSpawn, ChangeMap,
                              ChatMessage, InventoryAdd, InventoryRemove,
-                             NpcChoice, NpcClose, NpcMessage, NpcNext,
+                             NpcChoice, NpcClose, NpcMessage, NpcNext, PlayerStop,
+                             WalkResponse, build_name_request, build_walk,
                              build_npc_click, build_npc_close,
                              build_npc_menu_choice, build_npc_next, parse_packet)
 
@@ -808,8 +809,10 @@ class HandleResultTest(unittest.TestCase):
             yield [client._handle_packet(BeingRemove(123, reason=3))]
             self.assertEqual(client._follow_state, 'warping')
             yield [client._handle_packet(ChangeMap('other', 2, 1))]
-            client.beings[456] = Being(456, 'Alice', x=10, y=1)
-            for _ in range(6):
+            yield [client._handle_packet(BeingSpawn(456, x=10, y=1))]
+            self.assertIn(build_name_request(456), packets)
+            yield [client._handle_packet(BeingNameResponse(456, 'Alice'))]
+            for _ in range(4):
                 yield []
             self.assertEqual(client._follow_target_id, 456)
             yield [client._handle_packet(ChatMessage(456, 'Alice : Npc stop following me'))]
@@ -826,6 +829,44 @@ class HandleResultTest(unittest.TestCase):
                          [(5, 0), (6, 0), (9, 1)])
         self.assertFalse(client._follow_target_name)
         self.assertTrue(bot._jobs.empty() and bot._slow_jobs.empty())
+
+    def test_stop_following_finishes_only_the_step_already_sent(self):
+        for corrected in (False, True):
+            with self.subTest(corrected=corrected):
+                bot, client, packets, _ = self._planning_bot()
+                bot.cfg.update(debounce_seconds=0, wander=False)
+                client.beings[123] = Being(123, 'Alice', x=6, y=0)
+
+                def events():
+                    yield [client._handle_packet(ChatMessage(123, 'Alice : Npc follow me'))]
+                    client._walk_arrival = float('inf')
+                    yield [client._handle_packet(WalkResponse(x1=5, y1=0))]
+                    yield [client._handle_packet(ChatMessage(123, 'Alice : Npc stop following'))]
+                    if corrected:
+                        yield [client._handle_packet(PlayerStop(client.account_id, 2, 0))]
+                    client._walk_arrival = 0
+                    for _ in range(10):
+                        yield []
+                    bot._relogin = True
+                    yield []
+
+                stream = events()
+                client.process_packets = lambda timeout: next(stream)
+                bot._game_loop()
+                self.assertEqual(packets.count(build_walk(5, 0)), 1)
+                self.assertEqual(client.player.x, 2 if corrected else 5)
+                self.assertIsNone(client._walk_dest)
+                self.assertFalse(client._follow_target_name)
+
+    def test_stop_cancels_a_follow_request_still_in_the_chat_queue(self):
+        bot, client, packets, _ = self._planning_bot()
+        bot.cfg['debounce_seconds'] = 0
+        client.beings[123] = Being(123, 'Alice')
+        bot._queue_text('w:Alice', 'whisper', 'Alice', 'follow me')
+        bot._queue_text('p:Alice', 'public', 'Alice', 'Npc, stop following')
+        bot._dispatch_pending()
+        self.assertFalse(client._follow_target_name or bot.pending)
+        self.assertTrue(bot._jobs.empty())
 
     def test_follow_only_accepts_current_visible_speaker_and_yields_to_walk(self):
         bot, client, packets, _ = self._planning_bot()
