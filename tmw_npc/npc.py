@@ -52,7 +52,7 @@ from .chatlogic import (
     trim_history,
 )
 from .config import load_config, llm_token, resolve_system_prompt
-from .llm import ChatClient, Completion, LlmError
+from .llm import ChatClient, Completion, LlmError, LlmTimeout
 from .memory import Memory
 from .ratelimit import RateLimiter
 from .shops import (DEFAULT_SPEND_LIMIT, SHOP_TIMEOUT, SHOP_TOOLS,
@@ -169,6 +169,7 @@ class LlmResult:
     error: str = ''
     walk_id: int = 0
     generation: int = 0
+    timed_out: bool = False
 
 
 @dataclass
@@ -331,8 +332,7 @@ class NpcBot:
                          if cfg['ambient_lines'] else None)
         self._afterthoughts: dict[str, float] = {}  # key -> due time
         self._generation = 0
-        # Offline circuit breaker: N consecutive LLM errors logs the
-        # character out; a periodic probe job brings it back online.
+        # Check for slow completions before treating timeouts as an outage.
         self._llm_errors = 0
         self._offline = False
         self._relogin = False
@@ -1825,11 +1825,13 @@ class NpcBot:
         """Run one completion off-thread and package the result."""
         comp = Completion(content='')
         err = ''
+        timed_out = False
         try:
             comp = llm.complete(job.messages, tools=job.tools, kind=job.kind)
         except LlmError as e:
             log.warning('LLM %s error for %s: %s', job.kind, job.sender, e)
             err = str(e)
+            timed_out = isinstance(e, LlmTimeout)
         except Exception as e:
             log.error('Unexpected LLM error: %s', e, exc_info=True)
             err = str(e)
@@ -1838,7 +1840,7 @@ class NpcBot:
             user_text=job.user_text, reply=comp.content, kind=job.kind,
             tool_calls=comp.tool_calls, message=comp.message,
             messages=job.messages, tools=job.tools, rounds=job.rounds,
-            retries=job.retries, error=err, walk_id=job.walk_id,
+            retries=job.retries, error=err, timed_out=timed_out, walk_id=job.walk_id,
             generation=job.generation)
 
     def _llm_worker(self) -> None:
@@ -2254,6 +2256,11 @@ class NpcBot:
             except Exception as e:
                 log.error('Result handling error: %s', e, exc_info=True)
 
+    def _probe_llm(self) -> None:
+        self._enqueue_job(LlmJob(
+            key='probe', channel='', sender='', user_text='', kind='probe',
+            messages=[{'role': 'user', 'content': 'ping'}]))
+
     def _go_offline(self) -> None:
         """Log out of the game until the LLM endpoint recovers."""
         log.warning('LLM endpoint failing (%d consecutive errors); '
@@ -2300,17 +2307,22 @@ class NpcBot:
 
     def _handle_result(self, res: LlmResult) -> None:
         """Execute tool calls, speak reply content, update history."""
-        if res.kind != 'probe' and (
-                self.client is None
-                or self.client.map_conn is None):
-            return
+        threshold = max(1, self.cfg['llm_fail_threshold'])
         if res.kind == 'probe':
-            if res.error:
+            # A normal completion may have succeeded while the probe was queued.
+            if self._relogin or (not self._offline and self._llm_errors < threshold):
+                return
+            if res.error and self._offline:
                 log.info('LLM probe failed, staying offline')
-            else:
+            elif res.error:
+                self._go_offline()
+            elif self._offline:
                 log.info('LLM endpoint answered, relogging in')
                 self._offline = False
                 self._relogin = True
+                self._llm_errors = 0
+            else:
+                log.info('LLM probe answered after slow requests, staying online')
                 self._llm_errors = 0
             return
         client = self.client
@@ -2359,12 +2371,19 @@ class NpcBot:
             return
         if res.error:
             self._llm_errors += 1
-            if (self._llm_errors >= self.cfg['llm_fail_threshold']
-                    and not self._offline):
-                self._go_offline()
+            if self._llm_errors == threshold:
+                if res.timed_out:
+                    log.info('Checking the LLM endpoint after repeated errors')
+                    self._probe_llm()
+                else:
+                    self._go_offline()
         else:
             self._llm_errors = 0
         if self._offline:
+            return
+        if (res.timed_out and res.kind == 'reply' and res.generation == self._generation
+                and self.rate.allow()):
+            self._shop_reply(res.channel, res.sender, 'I took too long to answer that.')
             return
         if walk and walk.landing:
             if res.error or not (res.tool_calls or res.reply.strip()):
@@ -2718,6 +2737,7 @@ class NpcBot:
             self.char_name, world=creds.get('world', ''))
         if ok:
             self._relogin = False
+            self._llm_errors = 0
             self._dialog = None
             self._closed_dialog = None
             self._walk_turn = None
@@ -2797,11 +2817,7 @@ class NpcBot:
                 if time.monotonic() >= self._next_probe:
                     self._next_probe = (time.monotonic()
                                         + self.cfg['llm_probe_interval'])
-                    self._enqueue_job(LlmJob(
-                        key='probe', channel='', sender='',
-                        user_text='', kind='probe',
-                        messages=[{'role': 'user', 'content': 'ping'}],
-                        tools=None))
+                    self._probe_llm()
                 self._drain_results()
                 time.sleep(0.2)
                 continue

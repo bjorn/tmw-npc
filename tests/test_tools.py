@@ -25,7 +25,7 @@ from tmw_mcp.packets import (BeingNameResponse, BeingRemove, BeingSpawn, ChangeM
 from tmw_npc.agent import TaskLoop
 from tmw_npc.chatlogic import build_mention_pattern
 from tmw_npc.config import DEFAULTS
-from tmw_npc.llm import LlmError, ToolCall, parse_completion
+from tmw_npc.llm import ChatClient, LlmError, ToolCall, parse_completion
 from tmw_npc.memory import Memory
 from tmw_npc.npc import LlmJob, LlmResult, NpcBot
 from tmw_npc.ratelimit import RateLimiter
@@ -1931,10 +1931,47 @@ class HandleResultTest(unittest.TestCase):
         bot = self._bot()
         for _ in range(3):
             bot._handle_result(self._text_result(reply='',
-                                                 error='timeout'))
+                                                 error='HTTP 503 from LLM endpoint'))
         self.assertTrue(bot._offline)
         self.assertIsNone(bot.client)
         self.assertEqual(bot._jobs.qsize(), 0)
+
+    def _timeout_probe(self):
+        bot = self._bot()
+        job = LlmJob('w:Alice', 'whisper', 'Alice', 'walk to Doug', [], tools=bot.tools)
+        llm = ChatClient('https://example.com', 'test', 'token')
+        with patch('tmw_npc.llm.urllib.request.urlopen', side_effect=TimeoutError()):
+            for _ in range(4):
+                bot._handle_result(bot._run_job(llm, job))
+        self.assertFalse(bot._offline)
+        self.assertEqual(bot.client.calls, [('whisper', 'Alice', 'I took too long to answer that.')])
+        probe = bot._jobs.get_nowait()
+        self.assertEqual(probe.kind, 'probe')
+        self.assertEqual(probe.messages, [{'role': 'user', 'content': 'ping'}])
+        self.assertIsNone(probe.tools)
+        self.assertTrue(bot._jobs.empty())
+        return bot
+
+    def test_slow_requests_check_endpoint_before_logging_out(self):
+        bot = self._timeout_probe()
+        client = bot.client
+        bot._handle_result(self._text_result(kind='probe', reply='pong'))
+        self.assertIs(bot.client, client)
+        self.assertFalse(bot._offline or bot._relogin)
+        self.assertEqual(bot._llm_errors, 0)
+        self.assertEqual(len(client.calls), 1)
+        bot = self._timeout_probe()
+        bot._handle_result(self._text_result(kind='probe', reply='', error='timeout', timed_out=True))
+        self.assertTrue(bot._offline)
+        self.assertIsNone(bot.client)
+        self.assertTrue(bot._jobs.empty())
+
+    def test_fresh_success_supersedes_failed_timeout_probe(self):
+        bot = self._timeout_probe()
+        bot._handle_result(self._text_result(reply='Hello'))
+        bot._handle_result(self._text_result(kind='probe', reply='', error='timeout'))
+        self.assertFalse(bot._offline or bot._relogin)
+        self.assertEqual(bot._llm_errors, 0)
 
     def test_probe_result_relogs_in(self):
         bot = self._bot()

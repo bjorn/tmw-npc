@@ -149,6 +149,11 @@ See `npc-config.example.json` for every option. Highlights:
 - `llm_model`, `llm_endpoint`, `llm_token_env`: the backend.
   `llm_disable_thinking` (default true) sends
   `chat_template_kwargs.enable_thinking=false` to keep replies fast.
+- After `llm_fail_threshold` consecutive failures (default three),
+  Inferious logs out and checks for recovery every `llm_probe_interval`
+  seconds (default 300). If the last failure was a timeout, he first
+  sends a small health check and stays online if it succeeds. He never
+  repeats the timed-out player request.
 - `min_reply_interval`, `sender_cooldown`, `whisper_cooldown`: rate
   limits. `sender_cooldown` covers public chat, `whisper_cooldown`
   private whispers; each is per-sender, `min_reply_interval` is global.

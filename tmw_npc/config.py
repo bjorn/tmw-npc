@@ -76,8 +76,8 @@ DEFAULTS: dict = {
     'chime_interval': 120.0,     # seconds between ambient chime-in
                                  # checks; 0 disables
     'max_reply_chars': 200,      # Outgoing chat budget in UTF-8 bytes
-    # Circuit breaker: after this many consecutive LLM errors the bot
-    # logs off and probes the endpoint on an interval until it works.
+    # Check a timeout with a small probe at the failure threshold.
+    # During an outage, log off and probe periodically until recovery.
     'llm_fail_threshold': 3,
     'llm_probe_interval': 300.0,
 

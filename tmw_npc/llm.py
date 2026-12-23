@@ -40,6 +40,10 @@ class LlmError(Exception):
     """Raised when the chat completions call fails."""
 
 
+class LlmTimeout(LlmError):
+    """A slow completion can time out even when the endpoint is up."""
+
+
 @dataclass
 class ToolCall:
     """One tool call requested by the model."""
@@ -110,7 +114,7 @@ class ChatClient:
         }
         if tools:
             payload['tools'] = tools
-        if self.disable_thinking or kind == 'chime':
+        if self.disable_thinking or kind in ('chime', 'probe'):
             # Keep routine chat from spending tokens on hidden reasoning.
             payload['chat_template_kwargs'] = {'enable_thinking': False}
         body = json.dumps(payload).encode('utf-8')
@@ -151,6 +155,8 @@ class ChatClient:
                         raise LlmError(f'HTTP {e.code} from LLM endpoint') from e
             except (urllib.error.URLError, TimeoutError, OSError) as e:
                 error = type(e).__name__
+                if isinstance(getattr(e, 'reason', e), TimeoutError):
+                    raise LlmTimeout(f'LLM request failed: {error}') from e
                 raise LlmError(f'LLM request failed: {error}') from e
             except json.JSONDecodeError as e:
                 error = 'invalid_json'

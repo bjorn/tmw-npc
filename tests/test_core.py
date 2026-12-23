@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from contextlib import closing
 from unittest.mock import call, patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -27,7 +27,7 @@ from tmw_npc.chatlogic import (
     trim_history,
 )
 from tmw_npc.config import DEFAULTS, load_config
-from tmw_npc.llm import ChatClient, LlmError
+from tmw_npc.llm import ChatClient, LlmError, LlmTimeout
 from tmw_npc.ratelimit import RateLimiter
 
 
@@ -40,13 +40,23 @@ class ChatClientTest(unittest.TestCase):
                          io.BytesIO(b'upstream call failed'))
 
     @patch('tmw_npc.llm.urllib.request.urlopen')
-    def test_chime_skips_thinking_without_changing_afterthoughts(self, urlopen):
-        for kind in ('chime', 'afterthought'):
+    def test_chime_and_probe_skip_thinking_without_changing_afterthoughts(self, urlopen):
+        for kind in ('chime', 'probe', 'afterthought'):
             urlopen.return_value = io.BytesIO(b'{"choices":[{"message":{"content":"hi"}}]}')
             self.client.complete([], kind=kind)
             payload = json.loads(urlopen.call_args.args[0].data)
             self.assertEqual(payload.get('chat_template_kwargs'),
-                             {'enable_thinking': False} if kind == 'chime' else None)
+                             None if kind == 'afterthought' else {'enable_thinking': False})
+
+    @patch('tmw_npc.llm.urllib.request.urlopen')
+    def test_timeout_types_are_preserved_without_repeating_requests(self, urlopen):
+        for error in (TimeoutError(), URLError(TimeoutError())):
+            with self.subTest(error=error):
+                urlopen.reset_mock()
+                urlopen.side_effect = error
+                with self.assertRaises(LlmTimeout):
+                    self.client.complete([])
+                urlopen.assert_called_once()
 
     @patch('tmw_npc.llm.time.sleep')
     @patch('tmw_npc.llm.urllib.request.urlopen')
