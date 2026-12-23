@@ -159,11 +159,17 @@ See `npc-config.example.json` for every option. Highlights:
   reachable for an NPC, he uses the closest reachable unoccupied tile
   within the server click range (15 tiles per axis). Individual NPCs
   can still ask him to move closer.
-  This is a one-time walk, not a follow command.
+  Walking to a player by name is a one-time action.
   For requested walks, arrival or failure triggers one follow-up
   with the original request, so the bot can open a requested NPC
   dialog after arriving.
   Needs tmw-mcp 0.1.4 or newer (for `tmw_mcp.commands`).
+- Say "Inferious, follow me" while visible or whisper "follow me".
+  Inferious tracks the requesting player between messages, including
+  through a warp if he sees them leave from a known warp tile. Say
+  "Inferious, stop following me" or whisper "stop following" to stop.
+  Losing sight of the player for ten seconds also ends following.
+  A new walk, combat action or NPC interaction takes priority.
 - `use` activates one carried usable item by exact `name` or inventory `index`
   during a direct reply. It is separate from `equip`; the game server
   decides whether the item takes effect.

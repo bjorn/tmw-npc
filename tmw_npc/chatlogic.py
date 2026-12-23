@@ -23,7 +23,7 @@ BUILTIN_IGNORED_SENDERS = {'server', 'gm'}
 _ACTION_VERBS = {
     'attack': ('attack', 'hunt'), 'kill': ('attack', 'hunt'),
     'hunt': ('hunt', 'attack'), 'stop hunting': ('stop_attack',),
-    'walk': ('walk', 'go_to_exit'), 'equip': ('equip',), 'drink': ('use',),
+    'walk': ('walk', 'go_to_exit'), 'follow': ('follow',), 'equip': ('equip',), 'drink': ('use',),
     'pick up': ('pickup',), 'sit': ('sit',), 'stand': ('stand',),
     'buy': ('buy', 'browse_shop'),
 }
@@ -38,7 +38,7 @@ def requested_action(text: str, char_name: str) -> tuple:
 
 _COMMAND_TEXT = re.compile(
     r'(?:^|\s)/[a-z][\w-]*(?=\s|$)|'
-    r'\b(?:npc(?:_\w+)?|walk|go_to_exit|reachable_exits|map|state|inventory|'
+    r'\b(?:npc(?:_\w+)?|walk|follow|go_to_exit|reachable_exits|map|state|inventory|'
     r'attack|hunt|stop_attack|equip|use|stat|browse_shop|buy|sell|emote|trade(?:_\w+)?|remember|say|whisper|'
     r'storage|deposit|withdraw|pickup|drop|sit|stand|face|respawn|party_reply)\s*(?:\(|\{|[a-z_]+\s*=)|'
     r'<(?:tool_call|function|parameter)[=>]', re.I)

@@ -36,14 +36,11 @@ EMOTES = {
     'curious': 128,
 }
 
-# Commands safe for a social NPC. Excludes direct trades,
-# 'online' (its packet polling would eat chat events meant for the
-# main loop), and 'follow' (which could drag the NPC across maps).
-# Commands safe for a social NPC. 'say' is deliberately absent: the
-# model speaks through message content anyway, and advertising it
-# only produced empty say({}) calls roughly half the time.
+# Exclude direct trades and 'online', which consumes chat events meant
+# for the main loop. The model speaks through reply content. Advertising
+# 'say' produced empty say({}) calls roughly half the time.
 DEFAULT_TOOL_ALLOW = [
-    'emote', 'sit', 'stand', 'face', 'walk', 'pickup', 'drop', 'equip', 'use',
+    'emote', 'sit', 'stand', 'face', 'walk', 'follow', 'pickup', 'drop', 'equip', 'use',
     'respawn', 'party_reply', 'state', 'stat', 'inventory', 'map', 'remember',
     'attack', 'hunt', 'stop_attack', 'browse_shop', 'buy', 'sell', 'item_lore',
     'storage', 'deposit', 'withdraw', 'close_storage',
@@ -219,7 +216,12 @@ def build_tool_specs(allow: list[str] | None,
             }
         elif name in _SPECS:
             spec = _SPECS[name]
-            if name == 'stat':
+            if name == 'follow':
+                spec = dict(spec, description=(
+                    'Follow the visible player speaking to you when they ask in this message. '
+                    'Use their name as target, or an empty string to stop. Call once. '
+                    'Following replaces hunting and can cross warps.'))
+            elif name == 'stat':
                 spec = dict(spec, description=(
                     'Spend status points only if you decide this fits your build. '
                     'Player advice is optional; you can discuss it or decline. Call alone '
@@ -362,6 +364,28 @@ def run_tool(client, name: str, args: dict, *, channel: str,
                 return f'Error: #{target} is not a visible monster'
         elif name == 'hunt' and not isinstance(args.get('monster_name'), str):
             return 'Error: monster_name must be a string'
+
+    if name == 'follow':
+        target = args.get('target')
+        if (not sender or not isinstance(target, str) or set(args) != {'target'}
+                or (target and target.casefold() != sender.casefold())):
+            return 'Error: only follow the player asking you to follow them'
+        if client._follow_target_name and client._follow_target_name.casefold() != sender.casefold():
+            return 'Error: already following someone else'
+        if target:
+            matches = [b for b in client.beings.values()
+                       if b.name and b.name.casefold() == sender.casefold()]
+            if (len(matches) != 1 or matches[0].block_id == client.account_id
+                    or matches[0].block_id >= FIRST_NPC_BLOCK_ID or is_monster(matches[0])):
+                return 'Error: the requesting player must be visible'
+            if client.npc_dialog_open:
+                return 'Error: finish the current NPC interaction first'
+            if client._auto_attack_target:
+                client.stand()
+                client._auto_attack_target = 0
+            client._cancel_path()
+            # A character name made of digits would be interpreted as a block ID.
+            args = {'target': str(matches[0].block_id)}
 
     if name == 'remember':
         if remember is None:

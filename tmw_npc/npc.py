@@ -23,7 +23,7 @@ from collections import Counter, deque
 from dataclasses import dataclass, field, replace
 from xml.etree.ElementTree import ParseError
 
-from tmw_mcp.bot import run_auto_behaviors
+from tmw_mcp.bot import run_auto_behaviors, stop_follow
 from tmw_mcp.credentials import load_credentials, password_for_safety_check
 from tmw_mcp.game import GameClient, SP_ZENY
 from tmw_mcp.items import item_name
@@ -367,6 +367,11 @@ class NpcBot:
             # Don't carry out a queued decision after the requester changes the goal.
             self._close_storage(dialog, 'New player input interrupted the storage session.')
         directive = self._directive(text)
+        if (directive in ('stop following', 'stop following me', 'unfollow')
+                and self.client and self.client._follow_target_name.casefold() == sender.casefold()):
+            stop_follow(self.client)
+            self._shop_reply(channel, sender, 'I stopped following you.')
+            return
         if self._pending_stat and directive in ('cancel stats', 'stop stats') and (
                 sender, channel) == (self._pending_stat.sender, self._pending_stat.channel):
             self._pending_stat.target = 0
@@ -493,6 +498,7 @@ class NpcBot:
                     data.block_id == client.account_id):
                 log.info('We died; respawning')
                 self._record_recent_event('You died and the client requested respawn.')
+                stop_follow(client)
                 client.respawn()
 
     def _reset_combat_summary(self) -> None:
@@ -601,6 +607,7 @@ class NpcBot:
         result = run_tool(client, 'npc', {'npc_id': npc_id},
                           channel=res.channel, sender=res.sender, cfg=self.cfg)
         if not result.startswith(('Error', 'BLOCKED')):
+            stop_follow(client)
             client._cancel_path()
             self._closed_dialog = None
             self._dialog = DialogSession(
@@ -822,6 +829,7 @@ class NpcBot:
                 return ('Error: no matching explicit order; browse prices or ask the '
                         'player to specify buy/sell, count and exact item name')
             shop.limit = limit
+        stop_follow(client)
         self._shop = shop
         self._afterthoughts.pop(res.key, None)
         shop.deadline = time.monotonic() + 60
@@ -1252,9 +1260,11 @@ class NpcBot:
         result = run_tool(client, name, args, channel=res.channel,
                           sender=res.sender, cfg=self.cfg,
                           remember=remember, notify=notify)
+        if result.startswith(('Error', 'BLOCKED')):
+            return result
+        stop_follow(client)
         # Immediate outcomes already go through the normal tool-result path.
-        if (not walk.outcome
-                and not result.startswith(('Error', 'BLOCKED', 'Already'))
+        if (not walk.outcome and not result.startswith('Already')
                 and getattr(client, '_path_callback', None) is not None):
             if name == 'walk':
                 walk.target_name = args.get('name', args.get('npc_name', '')).strip()
@@ -1431,6 +1441,7 @@ class NpcBot:
             elif a.goal and a.goal.sender and a.goal.sender != sender:
                 answer = 'I already have an investigation for another player.'
             else:
+                stop_follow(self.client)
                 a.begin(goal, self.client.player.map_name, sender, channel)
                 answer = 'I will work on that task.'
         else:
@@ -1446,7 +1457,7 @@ class NpcBot:
 
     def _tick_agent(self):
         a = self.agent
-        if not a or a.paused:
+        if not a or a.paused or self.client._follow_target_name:
             return
         now = time.monotonic()
         if a.waiting:
@@ -1839,6 +1850,16 @@ class NpcBot:
         allowed = {t['function']['name'] for t in self.tools or []}
         if not self.client or not allowed:
             return False
+        if 'follow' in allowed and directive == 'follow me':
+            if self._shop or self._dialog:
+                reply = 'I need to finish this interaction before following you.'
+            else:
+                reply = run_tool(self.client, 'follow', {'target': sender},
+                                 channel=channel, sender=sender, cfg=self.cfg)
+                if not reply.startswith('Error'):
+                    self._walk_turn = None
+            self._shop_reply(channel, sender, reply)
+            return True
         if 'inventory' in allowed and re.fullmatch(
                 r'(?:please )?list (?:all |the |your )*(?:items? in your inventory by (?:their )?)?'
                 r'item ids\b(?: (?:and (?:the )?quantit(?:y|ies)|separated by (?:a )?space|in your inventory))*[.!]?',
@@ -1978,6 +1999,9 @@ class NpcBot:
                 nearby.append(f'Avatar sex at login: {sex}.')
             if self._dialog:
                 nearby.append(f'In NPC dialog with #{self._dialog.npc_id}.')
+            if client._follow_target_name:
+                nearby.append(f'Automatically following {client._follow_target_name}. '
+                              'A new walk or combat action ends following.')
             if beings:
                 def label(b):
                     return f'{b.name} (#{b.block_id}) at ({b.x}, {b.y})'
@@ -2250,7 +2274,7 @@ class NpcBot:
                 if not any(t['function']['name'] == tc.name for t in res.tools or []):
                     results[tc.id] = f'Error: {tc.name} was not offered on this turn'
                     continue
-                if (tc.name in COMBAT_TOOLS | {'go_to_exit', 'stat', 'drop'}
+                if (tc.name in COMBAT_TOOLS | {'go_to_exit', 'stat', 'drop', 'follow'}
                         and res.kind != 'reply'):
                     results[tc.id] = f'Error: {tc.name} requires a direct reply'
                     continue
@@ -2276,9 +2300,11 @@ class NpcBot:
                     else:
                         result = 'Error: dialog responses require an active NPC turn'
                 elif self._dialog and tc.name in {
-                        'walk', 'go_to_exit', 'pickup', 'attack', 'hunt',
+                        'walk', 'go_to_exit', 'follow', 'pickup', 'attack', 'hunt',
                         'respawn', 'use', 'stat'}:
                     result = 'Error: finish the NPC dialog before taking that action'
+                elif tc.name == 'follow' and res.generation != self._generation:
+                    result = 'Error: a newer message superseded this follow request'
                 elif tc.name == 'stat':
                     stat = tc.arguments.get('stat_name')
                     stat = stat.lower() if isinstance(stat, str) else ''
@@ -2313,7 +2339,11 @@ class NpcBot:
                 results[tc.id] = result
                 if result.startswith(('Error', 'BLOCKED')):
                     continue
-                if tc.name == 'say':
+                if tc.name == 'follow' and client._follow_target_name:
+                    self._walk_turn = None
+                elif tc.name in ('attack', 'hunt', 'sit'):
+                    stop_follow(client)
+                elif tc.name == 'say':
                     spoken.append(str(tc.arguments.get('message', '')))
                 elif tc.name in QUERY_TOOLS:
                     saw_query = True
@@ -2419,7 +2449,7 @@ class NpcBot:
                           and res.kind != 'afterthought'
                           and not self._dialog
                           and not self._shop and seg not in SHOP_TOOLS
-                          and seg not in COMBAT_TOOLS | DIALOG_TOOLS | {'use', 'stat'}
+                          and seg not in COMBAT_TOOLS | DIALOG_TOOLS | {'use', 'stat', 'follow'}
                           and (seg in ('say', 'whisper') or any(
                               t['function']['name'] == seg for t in res.tools or []))):
                         if seg == 'walk' and res.kind == 'reply':
@@ -2486,7 +2516,7 @@ class NpcBot:
         self._schedule_wander()
         if client._path_goal is not None or client._walk_dest is not None:
             return  # already moving
-        if client._auto_attack_target or client._hunt_type:
+        if client._auto_attack_target or client._hunt_type or client._follow_target_name:
             return
 
         from tmw_mcp.maps import load_collision
@@ -2630,8 +2660,8 @@ class NpcBot:
             self._dispatch_afterthoughts()
             self._dispatch_chime()
             self._tick_agent()
-            if _TOOLS_AVAILABLE and (client._hunt_type or
-                                     client._auto_attack_target):
+            if _TOOLS_AVAILABLE and (client._hunt_type or client._auto_attack_target
+                                     or client._follow_target_name):
                 target = client.beings.get(client._auto_attack_target)
                 if target is not None and (
                         target.block_id == client.account_id
@@ -2646,7 +2676,7 @@ class NpcBot:
             client.send_ping()
             tick_count += 1
             if tick_count % 25 == 0 and any(
-                    t['function']['name'] in ('npc', 'walk')
+                    t['function']['name'] in ('npc', 'walk', 'follow')
                     for t in self.tools or []):
                 for being in client.nearby_beings(15):
                     if not being.name and not is_monster(being) and not is_warp_being(being):

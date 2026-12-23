@@ -14,17 +14,20 @@ from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tmw_mcp.commands import TOOL_SPECS
-from tmw_mcp.game import GameClient, SP_ZENY
+from tmw_mcp.game import Being, GameClient, SP_ZENY
 from tmw_mcp.maps import CollisionMap
-from tmw_mcp.packets import (InventoryAdd, InventoryRemove, NpcChoice, NpcClose, NpcMessage, NpcNext,
+from tmw_mcp.packets import (BeingRemove, ChangeMap, ChatMessage, InventoryAdd, InventoryRemove,
+                             NpcChoice, NpcClose, NpcMessage, NpcNext,
                              build_npc_click, build_npc_close,
                              build_npc_menu_choice, build_npc_next, parse_packet)
 
 from tmw_npc.agent import TaskLoop
 from tmw_npc.chatlogic import build_mention_pattern
+from tmw_npc.config import DEFAULTS
 from tmw_npc.llm import LlmError, ToolCall, parse_completion
 from tmw_npc.memory import Memory
 from tmw_npc.npc import LlmJob, LlmResult, NpcBot
+from tmw_npc.ratelimit import RateLimiter
 from tmw_npc.tools import (
     DEFAULT_TOOL_ALLOW,
     EMOTES,
@@ -58,6 +61,7 @@ class StubClient:
                                       str_=5, agi=5, vit=5, int_=5, dex=5, luk=5)
         self._auto_attack_target = 0
         self._hunt_type = ''
+        self._follow_target_name = ''
         self.beings = {}
         self.floor_items = {}
         self.inventory = {}
@@ -168,9 +172,9 @@ class BuildToolSpecsTest(unittest.TestCase):
         self.assertEqual([s['function']['name'] for s in specs],
                          ['say'])
 
-    def test_follow_not_exposed(self):
-        self.assertNotIn('follow', [s['function']['name']
-                                    for s in build_tool_specs(None)])
+    def test_follow_is_separate_from_walking(self):
+        self.assertIn('follow', [s['function']['name'] for s in build_tool_specs(None)])
+        self.assertNotIn('follow', [s['function']['name'] for s in build_tool_specs(['walk'])])
 
     def test_inventory_and_storage_slots_are_distinct_from_item_ids(self):
         parameters = {s['function']['name']: s['function']['parameters']
@@ -795,6 +799,65 @@ class HandleResultTest(unittest.TestCase):
         bot._handle_result(res)
         self.assertTrue(bot._jobs.empty())
         self.assertEqual(bot.client.calls[-1], ('whisper', 'Alice', "I haven't taken that action."))
+
+    def test_follow_tracks_requester_through_warp_until_stopped(self):
+        bot, client, packets, _ = self._planning_bot()
+        bot.cfg = {**DEFAULTS, **bot.cfg, 'debounce_seconds': 0}
+        bot.rate = RateLimiter()
+        bot.home = (0, 0)
+        bot.next_wander_at = 0
+        client.beings[123] = Being(123, 'Alice', x=6, y=0)
+        client._hunt_type = 'Bat'
+        client._auto_attack_target = 22
+
+        def events():
+            yield [client._handle_packet(ChatMessage(123, 'Alice : Npc, follow me!'))]
+            self.assertEqual(client._follow_target_name, 'Alice')
+            self.assertFalse(client._auto_attack_target or client._hunt_type)
+            bot.agent.due = 0
+            yield [client._handle_packet(BeingRemove(123, reason=3))]
+            self.assertEqual(client._follow_state, 'warping')
+            yield [client._handle_packet(ChangeMap('other', 2, 1))]
+            client.beings[456] = Being(456, 'Alice', x=10, y=1)
+            for _ in range(6):
+                yield []
+            self.assertEqual(client._follow_target_id, 456)
+            yield [client._handle_packet(ChatMessage(456, 'Alice : Npc stop following me'))]
+            bot._relogin = True
+            yield []
+
+        stream = events()
+        client.process_packets = lambda timeout: next(stream)
+        cmap = CollisionMap('town', 7, 1, [[True] * 7], warps=[(6, 0, 1, 1)])
+        with patch('tmw_mcp.maps.load_collision', return_value=cmap), \
+                patch.object(client, 'walk_to') as move:
+            bot._game_loop()
+        self.assertEqual([call.args for call in move.call_args_list],
+                         [(5, 0), (6, 0), (9, 1)])
+        self.assertFalse(client._follow_target_name)
+        self.assertTrue(bot._jobs.empty() and bot._slow_jobs.empty())
+
+    def test_follow_only_accepts_current_visible_speaker_and_yields_to_walk(self):
+        bot, client, packets, _ = self._planning_bot()
+        follow = ToolCall('follow', 'follow', {'target': 'Alice'})
+        request = self._text_result(user_text='follow me to town', reply='', tool_calls=[follow])
+        bot._handle_result(request)
+        self.assertFalse(client._follow_target_name)
+        client.beings[42] = Being(42, 'Alice', x=2)
+        client.beings[43] = Being(43, 'Bob', x=3)
+        for change in (dict(sender='Bob'), dict(kind='chime'), dict(generation=-1)):
+            bot._handle_result(self._text_result(reply='', user_text='follow me',
+                                                 tool_calls=[follow], **change))
+            self.assertFalse(client._follow_target_name)
+        bot._handle_result(request)
+        self.assertEqual(client._follow_target_name, 'Alice')
+        with patch('tmw_mcp.commands.load_collision', return_value=None), \
+                patch('tmw_mcp.maps.load_collision', return_value=None):
+            bot._handle_result(self._text_result(
+                user_text='walk to (3,1)', reply='',
+                tool_calls=[ToolCall('walk', 'walk', {'x': 3, 'y': 1})]))
+        self.assertFalse(client._follow_target_name)
+        self.assertEqual(client._path_goal, (3, 1))
 
     def _text_result(self, reply='emote(speech) say Born in 1981.',
                      **kw):
