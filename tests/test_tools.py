@@ -1302,7 +1302,7 @@ class HandleResultTest(unittest.TestCase):
             kind=old.kind, walk_id=old.walk_id, reply='Stale reply'))
         self.assertFalse(bot._walk_turn.dispatched)
 
-    def _open_menu(self):
+    def _click_guide(self):
         bot = self._bot()
         client = bot.client = GameClient()
         packets = []
@@ -1315,11 +1315,58 @@ class HandleResultTest(unittest.TestCase):
             tool_calls=[ToolCall(id='open', name='npc',
                                  arguments={'npc_id': npc_id})]))
         self.assertEqual(packets, [build_npc_click(npc_id)])
+        return bot, packets, npc_id
+
+    def _open_menu(self):
+        bot, packets, npc_id = self._click_guide()
+        client = bot.client
         bot.handle_event(*client._handle_packet(NpcMessage(
             npc_id=npc_id, message='Where would you like to go?')))
         bot.handle_event(*client._handle_packet(NpcChoice(
             npc_id=npc_id, choices=['Cave', 'Town'])))
         return bot, packets, npc_id
+
+    def test_clicked_npc_can_answer_only_in_public_chat(self):
+        bot, packets, npc_id = self._click_guide()
+        line = b'Guide : Hello, Npc!\0'
+        packet = struct.pack('<HHI', 0x8d, 8 + len(line), npc_id) + line
+        bot.handle_event(*bot.client._handle_packet(parse_packet(0x8d, packet)))
+        bot._dialog.deadline = 0
+        with patch.object(bot.client, 'quit_cleanly') as quit_game:
+            bot._dispatch_dialog()
+            quit_game.assert_not_called()
+        self.assertEqual(packets, [build_npc_click(npc_id)])
+        self.assertFalse(bot._relogin or bot.client.npc_dialog_open or bot._dialog)
+        self.assertIn('Guide said: Hello, Npc!', bot._recent_events)
+        self.assertFalse(bot.pending)
+
+    def test_npc_chat_does_not_hide_dialog_or_unrelated_timeout(self):
+        for speaker, real_message in ((123, False), (110000001, True)):
+            with self.subTest(speaker=speaker):
+                bot, packets, npc_id = self._click_guide()
+                bot.handle_event('chat', SimpleNamespace(block_id=speaker, message='Guide : Hi'))
+                if real_message:
+                    bot.handle_event(*bot.client._handle_packet(NpcMessage(
+                        npc_id=npc_id, message='More to come')))
+                bot._dialog.deadline = 0
+                with patch.object(bot.client, 'quit_cleanly') as quit_game:
+                    bot._dispatch_dialog()
+                    quit_game.assert_called_once_with()
+                self.assertEqual(packets, [build_npc_click(npc_id)])
+
+    def test_planner_resumes_after_public_npc_reply(self):
+        bot, client, packets, npc_id = self._planning_bot()
+        self._decide(bot, 'focus', name='Vincent', why='Ask for work')
+        self._decide(bot, 'listen')
+        bot.handle_event('chat', SimpleNamespace(block_id=npc_id, message='Vincent : A song!'))
+        bot._dialog.deadline = 0
+        with patch.object(client, 'quit_cleanly') as quit_game:
+            bot._dispatch_dialog()
+            quit_game.assert_not_called()
+        self.assertFalse(bot.agent.waiting)
+        self.assertIn('Vincent said: A song!', bot.agent.goal.observations)
+        self.assertEqual(bot.agent.goal.failures, 0)
+        self.assertEqual(packets, [build_npc_click(npc_id)])
 
     def test_prompt_highlights_heavy_late_slot_and_floor_stack(self):
         bot = self._bot()

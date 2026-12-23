@@ -182,6 +182,7 @@ class DialogSession:
     request: LlmResult | None = None
     range_feedback: str = ''
     storage: StorageSession | None = None
+    public_reply: bool = False
 
 
 @dataclass
@@ -471,6 +472,13 @@ class NpcBot:
             if data.block_id == 0 or (client and data.block_id == client.account_id):
                 return  # our own echo
             sender, text = split_chat_message(data.message)
+            dialog = self._dialog
+            if dialog and data.block_id == dialog.npc_id and text:
+                # Some scripts use npctalk and end without opening a window.
+                # A line mentioning us is still an observation, not a request.
+                dialog.public_reply = True
+                self._record_recent_event(f'{dialog.label} said: {text}')
+                return
             if (self._ambient is not None
                     and not self._sender_ignored(sender)):
                 self._ambient.append(f'{sender}: {text[:100]}')
@@ -1032,10 +1040,19 @@ class NpcBot:
             return
         if dialog is None or dialog.job_key or time.monotonic() < dialog.deadline:
             return
+        client = self.client
+        # Give a real dialog following public speech the full response window.
+        if (dialog.public_reply and not dialog.action and not dialog.steps
+                and client.npc_id == dialog.npc_id and not client.npc_dialog):
+            self._dialog = None
+            client._reset_npc_dialog()
+            log.info('NPC #%d answered in public chat', dialog.npc_id)
+            if self._current_agent_request(dialog.request):
+                self._agent_wake(f'{dialog.label} answered in public chat.')
+            return
         if not dialog.action or dialog.steps >= DIALOG_MAX_STEPS:
             self._abort_dialog('no dialog response or step limit reached')
             return
-        client = self.client
         if client.npc_id != dialog.npc_id:
             self._abort_dialog('active NPC changed')
             return
