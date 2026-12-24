@@ -193,8 +193,11 @@ See `npc-config.example.json` for every option. Highlights:
   undo a transaction already sent to the server.
 - Ask Inferious what's in storage, to put something away or to get it
   back. The model can open a chest or use an NPC's item storage menu.
-  While storage is open it can inspect `inventory` and `storage`, then
-  `deposit` or `withdraw` by item name, type ID or source slot.
+  While storage is open, Inferious can inspect `inventory` and `storage`
+  together. Each `deposit`, `withdraw` or `close_storage` needs its own
+  turn. The client skips mixed actions and lets Inferious reconsider.
+  Three consecutive invalid combinations close the window.
+  Transfers accept an item name, type ID or source slot.
   Storing 28 Jeans Shorts takes one `deposit` call. The client
   checks the quantity, skips equipped gear and waits for
   confirmation of each slot before moving the next. If a transfer

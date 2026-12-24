@@ -672,6 +672,83 @@ class HandleResultTest(unittest.TestCase):
         client._handle_packet(parse_packet(code, data))
 
     @patch('tmw_npc.storage.item_name', side_effect={610: 'Jeans Shorts', 727: 'Iten'}.__getitem__)
+    def test_inventory_and_storage_can_be_inspected_together_before_a_transfer(self, _):
+        inventory = ToolCall('bag', 'inventory', {})
+        for calls in [(ToolCall('chest', 'storage', {}), inventory),
+                      (inventory, ToolCall('chest', 'storage', {'item': 'jeans shorts'}))]:
+            with self.subTest(calls=calls):
+                bot, sent, receive = self._open_storage()
+                self._shorts(bot.client, (3,), storage=True)
+                receive(0xf4, 'HIH11x', 4, 1, 727)
+                receive(0xf2, 'HH', 2, 500)
+                bot._dispatch_dialog()
+                self._dialog_reply(bot, bot._jobs.get_nowait(), *calls)
+                self.assertEqual(sent[1:], [])
+                self.assertEqual(bot._dialog.steps, 1)
+                self.assertIsNone(bot._dialog.storage.pending)
+                job = self._storage_call(bot, 'deposit', index=27, count=2)
+                context = job.messages[-1]['content']
+                self.assertIn('[slot 27; item ID 727]', context)
+                self.assertIn('Jeans Shorts (item ID 610, slot 3)', context)
+                self.assertEqual('Iten (item ID 727, slot 4)' in context,
+                                 calls[0].name == 'storage')
+                self.assertEqual(sent[1:], [struct.pack('<HHI', 0xf3, 27, 2)])
+                receive(0xf4, 'HIH11x', 4, 2, 727)
+                receive(0xaf, 'HH', 27, 2)
+                job = self._storage_call(bot, 'close_storage')
+                self.assertIn('Deposited 2 x Iten', job.messages[-1]['content'])
+                self.assertEqual(sent[-1], b'\xf7\x00')
+
+    def test_storage_never_executes_part_of_a_mixed_decision(self):
+        inventory = ToolCall('bag', 'inventory', {})
+        deposit = ToolCall('put', 'deposit', {'index': 27, 'count': 1})
+        withdraw = ToolCall('take', 'withdraw', {'index': 3, 'count': 1})
+        close = ToolCall('end', 'close_storage', {})
+        for calls in [(deposit, inventory), (inventory, withdraw), (deposit, withdraw),
+                      (close, inventory), (deposit, close)]:
+            with self.subTest(calls=calls):
+                bot, sent, _ = self._open_storage()
+                self._shorts(bot.client, (3,), storage=True)
+                bot._dispatch_dialog()
+                self._dialog_reply(bot, bot._jobs.get_nowait(), *calls)
+                self.assertEqual(sent[1:], [])
+                self.assertFalse(bot._dialog.storage.results)
+                self.assertIsNone(bot._dialog.storage.pending)
+                job = self._storage_call(bot, 'close_storage')
+                self.assertIn('No calls ran', job.messages[-1]['content'])
+                self.assertEqual(sent[1:], [b'\xf7\x00'])
+
+    def test_storage_respects_the_tool_limit_and_bounds_repeated_invalid_turns(self):
+        bot, sent, receive = self._open_storage()
+        bot.cfg['max_tool_calls'] = 1
+        for attempt in range(3):
+            self.assertFalse(sent[1:])
+            bot._dispatch_dialog()
+            job = bot._jobs.get_nowait()
+            self.assertIn('Call one tool per turn', job.messages[0]['content'])
+            self.assertEqual('No calls ran' in job.messages[-1]['content'], attempt > 0)
+            self._dialog_reply(bot, job, ToolCall('bag', 'inventory', {}),
+                               ToolCall('chest', 'storage', {}))
+        self.assertEqual(sent[1:], [b'\xf7\x00'])
+        receive(0xf8)
+        report = bot._jobs.get_nowait()
+        self.assertIn('Repeated incompatible storage actions', report.messages[-1]['content'])
+        self.assertNotIn('Carried weight', report.messages[-1]['content'])
+
+    def test_storage_checks_every_call_before_using_any_tool(self):
+        for bad in (ToolCall('bad', 'storage', {}, arguments_ok=False),
+                    ToolCall('bad', 'drop', {'item': '727', 'count': 1})):
+            with self.subTest(bad=bad):
+                bot, sent, _ = self._open_storage()
+                bot._dispatch_dialog()
+                with patch('tmw_npc.npc.run_tool') as run:
+                    self._dialog_reply(bot, bot._jobs.get_nowait(),
+                                       ToolCall('bag', 'inventory', {}), bad)
+                    run.assert_not_called()
+                self.assertEqual(sent[1:], [b'\xf7\x00'])
+                self.assertIsNone(bot._dialog.storage.pending)
+
+    @patch('tmw_npc.storage.item_name', side_effect={610: 'Jeans Shorts', 727: 'Iten'}.__getitem__)
     def test_one_storage_decision_moves_28_pairs_and_waits_for_each_slot(self, _):
         bot, sent, receive = self._open_storage()
         self._shorts(bot.client, range(30, 60))
@@ -811,9 +888,26 @@ class HandleResultTest(unittest.TestCase):
         receive(0xf8)
         report = bot._jobs.get_nowait()
         self.assertEqual(report.kind, 'storage_result')
-        self.assertIn('Withdrew 2 x Iten from storage slot 1.', report.messages[-1]['content'])
+        events = report.messages[-1]['content']
+        self.assertLess(events.index('Item storage opened.'), events.index('Deposited 2 x Iten'))
+        self.assertLess(events.index('Withdrew 2 x Iten from storage slot 1.'),
+                        events.index('Item storage closed after a client request.'))
         self.assertFalse(bot.client.npc_dialog_open)
         self.assertIsNone(bot._dialog)
+
+    def test_server_closure_discards_outstanding_inspection_without_guessing_a_timeout(self):
+        bot, sent, receive = self._open_storage()
+        bot._dispatch_dialog()
+        job = bot._jobs.get_nowait()
+        receive(0xf8)
+        self._dialog_reply(bot, job, ToolCall('bag', 'inventory', {}),
+                           ToolCall('chest', 'storage', {}))
+        report = bot._jobs.get_nowait()
+        self.assertEqual(report.kind, 'storage_result')
+        self.assertIn('The server closed item storage without a client request.',
+                      report.messages[-1]['content'])
+        self.assertFalse(sent[1:])
+        self.assertTrue(bot._jobs.empty())
 
     @patch('tmw_npc.storage.item_name', side_effect={1201: 'Knife', 727: 'Iten'}.__getitem__)
     def test_storage_resolves_duplicate_gear_by_source_slot(self, _):
@@ -882,6 +976,17 @@ class HandleResultTest(unittest.TestCase):
         self.assertEqual(sent, [b'\xf7\x00'])
         self.assertTrue(bot._jobs.empty())
 
+    def test_expired_storage_decision_closes_without_sending_a_transfer(self):
+        bot, sent, receive = self._open_storage()
+        bot._dispatch_dialog()
+        bot._dialog.deadline = 0
+        self._dialog_reply(bot, bot._jobs.get_nowait(),
+                           ToolCall('put', 'deposit', {'index': 27, 'count': 1}))
+        self.assertEqual(sent[1:], [b'\xf7\x00'])
+        receive(0xf8)
+        self.assertIn('Timed out waiting for a storage decision',
+                      bot._jobs.get_nowait().messages[-1]['content'])
+
     @patch('tmw_npc.storage.item_name', return_value='Iten')
     def test_storage_failure_and_timeout_do_not_repeat(self, _):
         bot, sent, receive = self._open_storage()
@@ -893,7 +998,9 @@ class HandleResultTest(unittest.TestCase):
         self._dialog_reply(bot, job, ToolCall(id='c', name='deposit', arguments={'item': 'Iten', 'count': 1}))
         self.assertEqual(sent[1:], [struct.pack('<HHI', 0xf3, 27, 1), b'\xf7\x00'])
         receive(0xf8)
-        self.assertIn('Unconfirmed deposit', bot._jobs.get_nowait().messages[-1]['content'])
+        report = bot._jobs.get_nowait().messages[-1]['content']
+        self.assertIn('Unconfirmed deposit', report)
+        self.assertIn('Timed out waiting for a transfer receipt', report)
 
     def test_banker_storage_with_and_without_close2(self):
         for close_first in (False, True):
