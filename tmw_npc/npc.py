@@ -2714,8 +2714,8 @@ class NpcBot:
         if time.monotonic() < self.next_wander_at:
             return
         self._schedule_wander()
-        if client._path_goal is not None or client._walk_dest is not None:
-            return  # already moving
+        if client._path_goal is not None or client._walk_dest is not None or client._pickup_queue:
+            return  # already moving or collecting loot
         if client._auto_attack_target or client._hunt_type or client._follow_target_name:
             return
 

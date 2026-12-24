@@ -14,7 +14,7 @@ from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tmw_mcp.commands import TOOL_SPECS
-from tmw_mcp.game import Being, GameClient, SP_ZENY
+from tmw_mcp.game import Being, FloorItem, GameClient, SP_ZENY
 from tmw_mcp.maps import CollisionMap
 from tmw_mcp.packets import (BeingNameResponse, BeingRemove, BeingSpawn, ChangeMap,
                              ChatMessage, InventoryAdd, InventoryRemove,
@@ -77,6 +77,9 @@ class StubClient:
 
     def queue_pickup(self, item_id):
         self.calls.append(('pickup', item_id))
+
+    def cancel_pickups(self):
+        pass
 
     def quit_cleanly(self):
         self.calls.append(('quit',))
@@ -779,6 +782,18 @@ class HandleResultTest(unittest.TestCase):
                 bot.handle_event(event, None)
                 self.assertEqual(bot.home, (x, 50))
                 self.assertEqual(bot.next_wander_at, 65)
+
+    def test_idle_wander_does_not_cancel_a_queued_pickup(self):
+        bot, client, packets, _ = self._planning_bot()
+        bot.cfg.update(wander=True, wander_radius=0)
+        bot.home = (5, 0)
+        bot.next_wander_at = 0
+        client.floor_items[7] = FloorItem(7, 610, 1, 1, 0)
+        client.queue_pickup(7)
+        with patch('tmw_mcp.maps.load_collision', return_value=None):
+            bot._maybe_wander()
+        client._advance_path()
+        self.assertEqual(packets, [struct.pack('<HI', 0x9f, 7)])
 
     def test_direct_attack_promise_is_held_for_one_grounded_retry(self):
         bot = self._bot()
