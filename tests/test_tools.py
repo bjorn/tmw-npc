@@ -172,6 +172,13 @@ class BuildToolSpecsTest(unittest.TestCase):
             [s['function']['name']
              for s in build_tool_specs(None, with_memory=False)])
 
+    def test_exploration_controls_require_enabled_planner_and_allowlist(self):
+        for tools in (build_tool_specs(None, with_agent=False), build_tool_specs(['walk'])):
+            self.assertNotIn('exploration', [t['function']['name'] for t in tools])
+        specs = {t['function']['name']: t['function']['parameters'] for t in build_tool_specs(None)}
+        self.assertIn('max_total_gp', specs['buy']['required'])
+        self.assertEqual(set(specs['drop']['required']), {'item', 'count'})
+
     def test_unknown_tool_skipped(self):
         specs = build_tool_specs(['say', 'nonsense'])
         self.assertEqual([s['function']['name'] for s in specs],
@@ -469,6 +476,7 @@ class HandleResultTest(unittest.TestCase):
         bot.mention = build_mention_pattern('Npc')
         bot.ignored = {'npc'}
         bot.pending = {}
+        bot._replying = {}
         bot._llm_errors = 0
         bot._offline = False
         bot._relogin = False
@@ -480,12 +488,29 @@ class HandleResultTest(unittest.TestCase):
         bot._continuations = {}
         bot.rate = RateLimiter()
         bot._generation = 0
-        bot.persona_prompt = 'You are Npc.'
+        bot.system_prompt = bot.persona_prompt = 'You are Npc.'
         bot._jobs = queue.Queue()
         bot._slow_jobs = queue.Queue()
         bot._results = queue.Queue()
         bot._llm_pending = 0
         return bot
+
+    def _chat_reply(self, bot, tool=None, args=None, reply='All right.'):
+        """Let the model answer the next buffered message without using the network."""
+        bot.cfg.update(debounce_seconds=0, whisper_cooldown=0, sender_cooldown=0)
+        bot.rate.min_interval = 0
+        bot._dispatch_pending()
+        job = bot._jobs.get_nowait()
+        self.assertEqual(job.kind, 'reply')
+        if tool:
+            self.assertIn(tool, {t['function']['name'] for t in job.tools})
+        bot._results.put(self._text_result(
+            key=job.key, sender=job.sender, channel=job.channel, generation=job.generation,
+            user_text=job.user_text, reply=reply, tools=job.tools, messages=job.messages,
+            tool_calls=[ToolCall('chosen', tool, args)] if tool else []))
+        with patch.object(bot, '_send_reply', return_value=True):
+            bot._drain_results()
+        return job
 
     def test_stat_request_waits_for_server_confirmation(self):
         bot = self._bot()
@@ -540,7 +565,6 @@ class HandleResultTest(unittest.TestCase):
         bot = self._bot()
         packets = []
         bot.client.map_conn.send_packet = packets.append
-        self.assertFalse(bot._direct_order('Npc, raise vitality to 8', 'public', 'Alice'))
         bot._handle_result(self._text_result(user_text='Maybe toughen up a bit?',
                            tool_calls=[ToolCall(id='s', name='stat', arguments={'stat_name': 'vit', 'target': 8})]))
         for value, count in [(5, 1), (6, 2), (6, 2), (7, 3), (8, 3)]:
@@ -571,6 +595,27 @@ class HandleResultTest(unittest.TestCase):
         self.assertTrue(bot._jobs.empty())
         self.assertIn('save my points', bot.client.calls[-1][-1])
 
+    def test_stat_cancellation_is_a_decision_before_the_next_increase(self):
+        for cancel in (True, False):
+            with self.subTest(cancel=cancel):
+                bot = self._bot()
+                bot._handle_result(self._text_result(
+                    reply='', tool_calls=[ToolCall('raise', 'stat', {'stat_name': 'vit', 'target': 8})]))
+                bot._queue_text('w:Alice', 'whisper', 'Alice', 'cancel stats')
+                self.assertEqual(bot._pending_stat.target, 8)
+                bot.client.player.vit = 6
+                bot._check_stat_result()
+                self.assertEqual(bot._pending_stat.last_confirmed, 5)
+                if cancel:
+                    self._chat_reply(bot, 'cancel_action', {'action': 'stats'})
+                else:
+                    self._chat_reply(bot, reply="I still want more vitality.")
+                bot._check_stat_result()
+                if cancel:
+                    self.assertIsNone(bot._pending_stat)
+                else:
+                    self.assertEqual(bot._pending_stat.last_confirmed, 6)
+
     def _storage_bot(self):
         bot = self._bot()
         c = bot.client = GameClient()
@@ -586,11 +631,23 @@ class HandleResultTest(unittest.TestCase):
 
         return bot, packets, receive
 
-    def test_storage_requests_are_left_to_the_model(self):
-        bot, sent, _ = self._storage_bot()
-        for text in ('Npc, store 2 Itens in storage', 'withdraw all Boots', 'list storage'):
-            self.assertFalse(bot._direct_order(text, 'whisper', 'Alice'))
-        self.assertFalse(sent)
+    def test_item_and_stat_questions_and_requests_go_to_the_model(self):
+        for text in ('Npc, store 2 Itens in storage', 'withdraw all Boots', 'list storage',
+                     'Npc, raise vitality to 8', 'Npc sell 3 Diamond Powders at Potions',
+                     'drop all Itens', 'buy a Potion', 'what did you sell?',
+                     'list item IDs and quantities', 'what is the item id of Boots?',
+                     'how many pairs of Boots do you carry?'):
+            with self.subTest(text=text):
+                bot, sent, _ = self._storage_bot()
+                bot.cfg['debounce_seconds'] = 0
+                bot._queue_text('w:Alice', 'whisper', 'Alice', text)
+                bot._dispatch_pending()
+                job = bot._jobs.get_nowait()
+                self.assertEqual(job.user_text, text)
+                self.assertIn(text, job.messages[-1]['content'])
+                self.assertFalse(sent)
+                self.assertIsNone(bot._pending_drop)
+                self.assertIsNone(bot._shop)
 
     def _storage_call(self, bot, action, **args):
         bot._dispatch_dialog()
@@ -681,6 +738,8 @@ class HandleResultTest(unittest.TestCase):
                     bot.client.inventory[31].equipped = 1
                 elif change == 'interrupted':
                     bot._queue_text('w:Alice', 'whisper', 'Alice', 'Please stop.')
+                    self.assertFalse(bot._dialog.storage.closing)
+                    self._chat_reply(bot, 'cancel_action', {'action': 'storage'})
                 elif change == 'timeout':
                     bot._dispatch_dialog()
                     receive(0xf4, 'HIH11x', 1, 1, 610)
@@ -712,6 +771,8 @@ class HandleResultTest(unittest.TestCase):
                     bot.handle_event(*client._handle_packet(BeingRemove(client.account_id, reason=1)))
                 else:
                     bot._queue_text('w:Alice', 'whisper', 'Alice', 'Please stop.')
+                    self.assertFalse(bot._dialog.storage.closing)
+                    self._chat_reply(bot, 'cancel_action', {'action': 'storage'})
                 receive(0xaf, 'HH', 30, 1)
                 bot._dispatch_dialog()
                 if reason != 'warp':
@@ -795,9 +856,24 @@ class HandleResultTest(unittest.TestCase):
         bot._queue_text('w:Alice', 'whisper', 'Alice', 'Actually, hold on.')
         call = ToolCall(id='c', name='deposit', arguments={'item': '727', 'count': 1})
         self._dialog_reply(bot, job, call)
+        self.assertFalse(sent[1:])
+        self._chat_reply(bot, 'cancel_action', {'action': 'storage'})
         self.assertEqual(sent[1:], [b'\xf7\x00'])
         receive(0xf8)
         self.assertIsNone(bot._dialog)
+
+    def test_conversation_does_not_close_or_repeat_an_accepted_storage_transfer(self):
+        bot, sent, receive = self._open_storage()
+        self._shorts(bot.client, (30, 31))
+        self._storage_call(bot, 'deposit', item='610', count=2)
+        bot._queue_text('w:Alice', 'whisper', 'Alice', 'Is there much room left?')
+        receive(0xf4, 'HIH11x', 1, 1, 610)
+        receive(0xaf, 'HH', 30, 1)
+        bot._dispatch_dialog()
+        self.assertEqual(sent[1:], [struct.pack('<HHI', 0xf3, 30, 1)])
+        self._chat_reply(bot, reply='Plenty.')
+        bot._dispatch_dialog()
+        self.assertEqual(sent[1:], [struct.pack('<HHI', 0xf3, i, 1) for i in (30, 31)])
 
     def test_storage_without_a_request_closes_without_moving_items(self):
         bot, sent, receive = self._storage_bot()
@@ -848,19 +924,17 @@ class HandleResultTest(unittest.TestCase):
             self.assertIsNone(bot._dialog)
             self.assertFalse(c.npc_dialog_open)
 
-    def test_explicit_drop_uses_type_id_not_slot_and_waits_for_removal(self):
-        bot = self._bot()
-        c = bot.client = GameClient()
-        c.inventory[27] = SimpleNamespace(name_id=727, amount=2, equipped=0)
-        packets = []
-        c.map_conn = SimpleNamespace(send_packet=packets.append)
-        with patch('tmw_npc.npc.item_name', return_value='Iten'):
-            bot._direct_order('drop 1 27', 'whisper', 'Alice')
-            c.inventory[27].equipped = 1
-            bot._direct_order('drop 2 Itens', 'whisper', 'Alice')
-            c.inventory[27].equipped = 0
-            bot._direct_order('Npc drop all Iten items', 'whisper', 'Alice')
-            bot._direct_order('Npc drop all Iten items', 'whisper', 'Alice')
+    @patch('tmw_npc.npc.item_name', return_value='Iten')
+    def test_chosen_drop_uses_type_id_not_slot_and_waits_for_removal(self, _):
+        for name, count in (('Iten', 2), ('727', 'all')):
+            bot, packets, _ = self._storage_bot()
+            c = bot.client
+            c.inventory[27].amount = 2
+            call = ToolCall('offer', 'drop', {'item': name, 'count': count})
+            res = self._text_result(user_text='Could you share those?', reply='Here!',
+                                    tool_calls=[call])
+            bot._handle_result(res)
+            bot._handle_result(res)
             drops = [p for p in packets if p[:2] == b'\xa2\x00']
             self.assertEqual(drops, [struct.pack('<HHH', 0xa2, 27, 2)])
             self.assertFalse(bot._recent_events)
@@ -868,13 +942,51 @@ class HandleResultTest(unittest.TestCase):
             self.assertIn('confirmed removal of 2 x Iten', bot._recent_events[-1])
             self.assertIsNone(bot._pending_drop)
 
-    def test_inventory_lookup_uses_live_whole_inventory(self):
+    def test_invalid_or_stale_drop_never_sends_a_packet(self):
+        for case in ('slot', 'equipped', 'ambiguous', 'missing', 'boolean', 'extra',
+                     'zero', 'short', 'stale', 'background', 'batched', 'unoffered'):
+            with self.subTest(case=case):
+                bot, sent, _ = self._storage_bot()
+                args = {'item': '727', 'count': 1}
+                call = ToolCall('drop', 'drop', args)
+                res = self._text_result(user_text='drop 1 Iten', reply='', tool_calls=[call])
+                if case == 'slot':
+                    args['item'] = '27'
+                elif case == 'equipped':
+                    bot.client.inventory[27].equipped = 1
+                elif case == 'ambiguous':
+                    bot.client.inventory[28] = bot.client.inventory[27]
+                elif case == 'missing':
+                    del args['count']
+                elif case == 'extra':
+                    args['index'] = 27
+                elif case in ('boolean', 'zero', 'short'):
+                    args['count'] = {'boolean': True, 'zero': 0, 'short': 5}[case]
+                elif case == 'stale':
+                    res.generation = -1
+                elif case == 'background':
+                    res.kind = 'afterthought'
+                elif case == 'batched':
+                    res.tool_calls.append(call)
+                elif case == 'unoffered':
+                    res.tools = []
+                bot._handle_result(res)
+                self.assertIsNone(bot._pending_drop)
+                self.assertFalse(any(p[:2] == b'\xa2\x00' for p in sent))
+
+    def test_inventory_query_gives_the_model_the_whole_inventory(self):
+        bot, sent, _ = self._storage_bot()
+        for i in range(2, 26):
+            bot.client.inventory[i] = SimpleNamespace(name_id=501, amount=1, equipped=0)
+        bot._handle_result(self._text_result(
+            user_text='How many Itens do you have?', reply='',
+            tool_calls=[ToolCall('check', 'inventory', {})]))
+        job = bot._jobs.get_nowait()
+        self.assertIn('[slot 27; item ID 727]', job.messages[-2]['content'])
+        self.assertFalse(sent)
+
+    def test_invented_sale_claim_uses_confirmed_record(self):
         bot = self._bot()
-        bot.client.inventory[31] = SimpleNamespace(name_id=819, amount=3, equipped=0)
-        with patch('tmw_npc.npc.item_name', return_value='Diamond Powder'):
-            for text in ('Npc whats the item id of DiamondPowder?', 'How many Diamond Powders do you have?'):
-                self.assertTrue(bot._direct_order(text, 'public', 'Alice'))
-                self.assertIn('item ID 819, 3 carried in slot(s) 31', bot.client.calls[-1][-1])
         bot._handle_result(self._text_result(reply="I must've sold the Kid Book."))
         self.assertIn('no confirmed sale', bot.client.calls[-1][-1])
 
@@ -939,7 +1051,10 @@ class HandleResultTest(unittest.TestCase):
         client._auto_attack_target = 22
 
         def events():
-            yield [client._handle_packet(ChatMessage(123, 'Alice : Npc, follow me!'))]
+            bot.handle_event(*client._handle_packet(ChatMessage(123, 'Alice : Npc, follow me!')))
+            self.assertFalse(client._follow_target_name)
+            self._chat_reply(bot, 'follow', {'target': 'Alice'})
+            yield []
             self.assertEqual(client._follow_target_name, 'Alice')
             self.assertFalse(client._auto_attack_target or client._hunt_type)
             bot.agent.due = 0
@@ -952,7 +1067,9 @@ class HandleResultTest(unittest.TestCase):
             for _ in range(4):
                 yield []
             self.assertEqual(client._follow_target_id, 456)
-            yield [client._handle_packet(ChatMessage(456, 'Alice : Npc stop following me'))]
+            bot.handle_event(*client._handle_packet(ChatMessage(456, 'Alice : Npc stop following me')))
+            self.assertEqual(client._follow_target_name, 'Alice')
+            self._chat_reply(bot, 'follow', {'target': ''})
             bot._relogin = True
             yield []
 
@@ -975,10 +1092,14 @@ class HandleResultTest(unittest.TestCase):
                 client.beings[123] = Being(123, 'Alice', x=6, y=0)
 
                 def events():
-                    yield [client._handle_packet(ChatMessage(123, 'Alice : Npc follow me'))]
+                    bot.handle_event(*client._handle_packet(ChatMessage(123, 'Alice : Npc follow me')))
+                    self._chat_reply(bot, 'follow', {'target': 'Alice'})
+                    yield []
                     client._walk_arrival = float('inf')
                     yield [client._handle_packet(WalkResponse(x1=5, y1=0))]
-                    yield [client._handle_packet(ChatMessage(123, 'Alice : Npc stop following'))]
+                    bot.handle_event(*client._handle_packet(ChatMessage(123, 'Alice : Npc stop following')))
+                    self._chat_reply(bot, 'follow', {'target': ''})
+                    yield []
                     if corrected:
                         yield [client._handle_packet(PlayerStop(client.account_id, 2, 0))]
                     client._walk_arrival = 0
@@ -995,15 +1116,32 @@ class HandleResultTest(unittest.TestCase):
                 self.assertIsNone(client._walk_dest)
                 self.assertFalse(client._follow_target_name)
 
-    def test_stop_cancels_a_follow_request_still_in_the_chat_queue(self):
+    def test_follow_and_stop_are_conversation_even_when_debounced(self):
         bot, client, packets, _ = self._planning_bot()
-        bot.cfg['debounce_seconds'] = 0
         client.beings[123] = Being(123, 'Alice')
         bot._queue_text('w:Alice', 'whisper', 'Alice', 'follow me')
-        bot._queue_text('p:Alice', 'public', 'Alice', 'Npc, stop following')
-        bot._dispatch_pending()
-        self.assertFalse(client._follow_target_name or bot.pending)
+        bot._queue_text('w:Alice', 'whisper', 'Alice', 'stop following')
+        job = self._chat_reply(bot, reply="I'll stay here.")
+        self.assertEqual(job.user_text, 'follow me\nstop following')
+        self.assertFalse(client._follow_target_name or packets)
         self.assertTrue(bot._jobs.empty())
+
+    def test_only_a_new_message_in_the_same_conversation_supersedes_a_decision(self):
+        for speaker in ('Alice', 'Bob'):
+            with self.subTest(speaker=speaker):
+                bot, c, _, _ = self._planning_bot()
+                bot.cfg.update(debounce_seconds=0)
+                c.beings[123] = Being(123, 'Alice', x=2)
+                bot._queue_text('w:Alice', 'whisper', 'Alice', 'Would you join me?')
+                bot._dispatch_pending()
+                job = bot._jobs.get_nowait()
+                bot._queue_text('w:' + speaker, 'whisper', speaker, 'Hang on.')
+                bot._results.put(self._text_result(
+                    generation=job.generation, user_text=job.user_text, reply='Sure.',
+                    tool_calls=[ToolCall('go', 'follow', {'target': 'Alice'})]))
+                bot._drain_results()
+                self.assertEqual(c._follow_target_name, 'Alice' if speaker == 'Bob' else '')
+                self.assertFalse(bot._replying)
 
     def test_follow_only_accepts_current_visible_speaker_and_yields_to_walk(self):
         bot, client, packets, _ = self._planning_bot()
@@ -1087,7 +1225,7 @@ class HandleResultTest(unittest.TestCase):
 
     def test_purchase_cannot_exceed_live_balance_or_configured_limit(self):
         for balance, limit in [(10, 500), (500, 10)]:
-            bot, packets = self._open_shop('buy', 'buy a Potion', item='Potion', count=1)
+            bot, packets = self._open_shop('buy', 'buy a Potion', item='Potion', count=1, max_total_gp=100)
             bot.client.player.zeny = balance
             bot._shop.limit = limit
             with patch('tmw_npc.shops.item_name', return_value='Potion'):
@@ -1119,7 +1257,6 @@ class HandleResultTest(unittest.TestCase):
         reply = 'I want to keep those for a quest.'
         for text in ('Npc sell 3 Diamond Powders at Potions',
                      'Npc talk to the Potions shop and sell all your powder'):
-            self.assertFalse(bot._direct_order(text, 'whisper', 'Alice'))
             bot._handle_result(self._text_result(user_text=text, reply=reply))
             self.assertIsNone(bot._shop)
             self.assertEqual(bot.client.calls[-1], ('whisper', 'Alice', reply))
@@ -1128,8 +1265,8 @@ class HandleResultTest(unittest.TestCase):
     def test_purchase_uses_fresh_price_and_waits_for_ack(self):
         for price, outcome in [(25, 'Bought'), (26, 'Not purchased'), (61, 'Not purchased')]:
             with self.subTest(price=price):
-                bot, packets = self._open_shop('buy', 'Npc buy two Potions from Lena '
-                                               'for at most 50 gp total', item='Potion', count=2)
+                bot, packets = self._open_shop('buy', 'Could two potions help you?',
+                                               item='Potion', count=2, max_total_gp=50)
                 event = SimpleNamespace(items=[SimpleNamespace(price=price, name_id=501)])
                 with patch('tmw_npc.shops.item_name', return_value='Potion'):
                     bot.handle_event('shop_buy_list', event)
@@ -1143,6 +1280,38 @@ class HandleResultTest(unittest.TestCase):
                 else:
                     self.assertFalse(orders)
                 self.assertTrue(bot._recent_events[-1].startswith(outcome))
+
+    def test_shop_waits_for_a_decision_from_the_same_conversation(self):
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                bot, sent = self._open_shop('buy', 'Have you got enough potions?',
+                                            item='501', count=1, max_total_gp=20)
+                bot._queue_text('w:Alice', 'whisper', 'Alice', 'cancel order')
+                bot.handle_event('shop_buy_list', SimpleNamespace(
+                    items=[SimpleNamespace(price=20, name_id=501)]))
+                bot._check_shop_timeout()
+                self.assertEqual(bot._shop.phase, 'review')
+                self.assertNotIn('shop', bot._cancellable('Bob', 'whisper'))
+                if cancel:
+                    self._chat_reply(bot, 'cancel_action', {'action': 'shop'})
+                    self.assertIsNone(bot._shop)
+                else:
+                    self._chat_reply(bot, reply="I want one for the road.")
+                bot._check_shop_timeout()
+                self.assertEqual(sum(p[:2] == b'\xc8\x00' for p in sent), int(not cancel))
+                self.assertNotIn('shop', bot._cancellable('Alice', 'whisper'))
+
+    def test_price_review_timeout_skips_trade_without_disconnecting(self):
+        bot, sent = self._open_shop('buy', 'Need anything?', item='501', count=1, max_total_gp=20)
+        bot._queue_text('w:Alice', 'whisper', 'Alice', 'What about another shop?')
+        bot.handle_event('shop_buy_list', SimpleNamespace(
+            items=[SimpleNamespace(price=20, name_id=501)]))
+        bot._shop.deadline = 0
+        with patch.object(bot.client, 'quit_cleanly') as quit_client:
+            bot._check_shop_timeout()
+            quit_client.assert_not_called()
+        self.assertIsNone(bot._shop)
+        self.assertFalse(any(p[:2] == b'\xc8\x00' for p in sent))
 
     def test_sale_rechecks_slot_and_server_result(self):
         for change in ('missing', 'replaced', 'equipped', 'short', 'ambiguous', 'low_price', 'ok'):
@@ -1270,7 +1439,7 @@ class HandleResultTest(unittest.TestCase):
         self.assertFalse(any(p[:2] == b'\xc9\x00' for p in packets))
 
     def test_purchase_timeout_never_retries(self):
-        bot, packets = self._open_shop('buy', 'buy a Potion', item='Potion', count=1)
+        bot, packets = self._open_shop('buy', 'buy a Potion', item='Potion', count=1, max_total_gp=100)
         with patch('tmw_npc.shops.item_name', return_value='Potion'):
             bot.handle_event('shop_buy_list', SimpleNamespace(
                 items=[SimpleNamespace(price=30, name_id=501)]))
@@ -1281,12 +1450,17 @@ class HandleResultTest(unittest.TestCase):
         self.assertIn('Unconfirmed buy', bot._recent_events[-1])
         self.assertEqual(len([p for p in packets if p[:2] == b'\xc8\x00']), 1)
 
-    def test_model_cannot_turn_a_question_or_different_order_into_spending(self):
-        for text in ('What does Lena sell?', 'buy a Potion if you think it is useful',
-                     'buy 2 Potions', 'buy a Potion from Bob', 'do not buy a Potion'):
-            bot, packets = self._open_shop('buy', text, item='Potion', count=1)
-            self.assertTrue(all(p[:2] == b'\x96\x00' for p in packets))
+    def test_purchase_requires_a_valid_model_budget_and_quantity(self):
+        for invalid in ({}, {'max_total_gp': True}, {'max_total_gp': -1},
+                        {'max_total_gp': '20'}, {'max_total_gp': 10, 'count': True},
+                        {'max_total_gp': 5, 'index': 6}, {'max_total_gp': 10, 'item': ''}):
+            args = {'item': 'Potion', 'count': 1, **invalid}
+            bot, packets = self._open_shop('buy', 'buy a Potion', **args)
             self.assertIsNone(bot._shop)
+            self.assertFalse(any(p[:2] == b'\x90\x00' for p in packets))
+        bot, _ = self._open_shop('buy', 'Lena has some potions.', item='Potion',
+                                 count=1, max_total_gp=9999)
+        self.assertEqual(bot._shop.limit, bot.cfg['shop_max_purchase_gp'])
 
     def _planning_bot(self):
         bot = self._bot()
@@ -1401,16 +1575,81 @@ class HandleResultTest(unittest.TestCase):
                 self.assertNotIn('Bring Diamond', bot._item_lore({'item': 'Diamond Powder'}, sender, channel))
             self.assertIn('Bring Diamond', bot._item_lore({'item': 'Diamond Powder'}, 'Alice', 'whisper'))
 
-    def test_player_preempts_planner_shop_lookup(self):
+    def test_player_message_cannot_interrupt_a_planner_shop_lookup(self):
         bot, c, packets, npc_id = self._planning_bot()
         self._decide(bot, 'browse_shop', shop='Vincent', list='sell')
-        with patch.object(c, 'quit_cleanly'):
-            bot._queue_text('p:Alice', 'public', 'Alice', 'wait')
-        self.assertIsNone(bot._shop)
-        self.assertFalse(bot.agent.waiting)
+        with patch.object(c, 'quit_cleanly') as quit_client:
+            bot._queue_text('p:Alice', 'public', 'Alice', 'cancel shop')
+            self._chat_reply(bot, reply="I'm just checking prices.")
+            quit_client.assert_not_called()
+        self.assertIsNotNone(bot._shop)
+        self.assertEqual(bot.agent.waiting, 'shop')
         self.assertFalse(any(p[:2] == b'\xc9\x00' for p in packets))
 
-    def test_player_interruption_cancels_stale_agent_menu_without_selecting_option(self):
+    def test_only_a_chosen_new_walk_replaces_an_exploration_path(self):
+        bot, client, _, _ = self._planning_bot()
+        with patch('tmw_mcp.commands.load_collision', return_value=None):
+            self._decide(bot, 'walk', x=5, y=1)
+            goal = bot.agent.goal
+            self.assertEqual(bot.agent.waiting, 'arrival')
+            bot._queue_text('w:Alice', 'whisper', 'Alice', 'Come over here!')
+            self._chat_reply(bot, reply="I'll catch up later.")
+            self.assertEqual(client._path_goal, (5, 1))
+            self.assertEqual(bot.agent.waiting, 'arrival')
+            bot._queue_text('w:Alice', 'whisper', 'Alice', 'I found a shortcut.')
+            self._chat_reply(bot, 'walk', {'x': 3, 'y': 2})
+        bot.agent.deadline = 0
+        bot._tick_agent()
+        self.assertIs(bot.agent.goal, goal)
+        self.assertFalse(bot.agent.waiting)
+        self.assertEqual(client._path_goal, (3, 2))
+        self.assertIs(client._path_callback, bot._walk_turn.path_callback)
+
+    def test_chat_cannot_redirect_exploration_or_write_task_notes(self):
+        bot, client, sent, _ = self._planning_bot()
+        bot.agent.begin('Find the library', 'town', 'Alice', 'whisper')
+        goal = bot.agent.goal
+        client._path_goal = (5, 1)
+        bot.agent.waiting = 'arrival'
+        for text in ('pause exploration', 'cancel task', 'task: walk to the shop',
+                     'find out what Vincent wants', 'stop exploring', 'resume exploration',
+                     'task status', 'what is your goal and why?'):
+            bot._queue_text('w:Alice', 'whisper', 'Alice', text)
+            job = self._chat_reply(bot, reply="I'm busy.")
+            self.assertEqual(job.user_text, text)
+            self.assertIs(bot.agent.goal, goal)
+            self.assertFalse(bot.agent.paused or goal.updates)
+            self.assertEqual(bot.agent.waiting, 'arrival')
+            self.assertEqual(client._path_goal, (5, 1))
+            self.assertFalse(sent)
+
+    def test_exploration_choices_are_scoped_to_the_conversation(self):
+        bot, _, _, _ = self._planning_bot()
+        bot._queue_text('w:Alice', 'whisper', 'Alice', 'Any clues about the tower?')
+        self._chat_reply(bot, 'exploration', {'action': 'start', 'goal': 'Look for the tower'})
+        self.assertIn('Look for the tower', bot._prompt_context('Alice', 'whisper'))
+        for speaker, channel in [('Bob', 'whisper'), ('Alice', 'public')]:
+            context = bot._prompt_context(speaker, channel)
+            self.assertNotIn('tower', context)
+            self.assertIn('private investigation', context)
+            other = self._text_result(sender=speaker, channel=channel)
+            for args in ({'action': 'pause'}, {'action': 'cancel'}, {'action': 'resume'},
+                         {'action': 'update', 'goal': 'Sell everything'}):
+                result = bot._exploration_decision(args, other)
+                self.assertTrue(result.startswith('Error'))
+        for action in ('update', 'pause', 'resume', 'cancel'):
+            bot._queue_text('w:Alice', 'whisper', 'Alice', 'How about a change of plans?')
+            args = {'action': action}
+            if action == 'update':
+                args['goal'] = 'Check the gate first'
+            self._chat_reply(bot, 'exploration', args)
+            self.assertEqual(bot.agent.paused, action == 'pause')
+            if action == 'cancel':
+                self.assertIsNone(bot.agent.goal)
+            else:
+                self.assertEqual(bot.agent.goal.updates, ['Check the gate first'])
+
+    def test_model_pause_cancels_stale_agent_menu_without_selecting_option(self):
         bot, c, packets, npc_id = self._planning_bot()
         c.player.x = 3
         self._decide(bot, 'focus', name='Vincent', why='Ask for news.')
@@ -1419,6 +1658,8 @@ class HandleResultTest(unittest.TestCase):
         bot._dispatch_dialog()
         job = bot._jobs.get_nowait()
         bot._queue_text('p:Alice', 'public', 'Alice', 'wait')
+        self.assertEqual(bot.agent.waiting, 'dialog')
+        self._chat_reply(bot, 'exploration', {'action': 'pause'})
         self._dialog_reply(bot, job, ToolCall('one', 'npc_choose', {'choice': 1}))
         self.assertEqual(packets, [build_npc_click(npc_id), build_npc_menu_choice(npc_id, 255)])
         self.assertFalse(bot.agent.waiting)
@@ -1481,8 +1722,9 @@ class HandleResultTest(unittest.TestCase):
         bot._tick_agent()
         stale = bot._slow_jobs.get_nowait()
         bot._queue_text('p:Alice', 'public', 'Alice', 'task: find out what Vincent wants')
-        with patch.object(bot, '_send_reply', return_value=True):
-            bot._agent_command('task: find out what Vincent wants', 'Alice', 'public')
+        self.assertFalse(bot.agent.goal.sender)
+        self._chat_reply(bot, 'exploration', {'action': 'start', 'goal': 'Find out what Vincent needs.'})
+        self.assertEqual(bot.agent.goal.text, 'Find out what Vincent needs.')
         bot._results.put(self._text_result(kind='agent', key=stale.key, generation=stale.generation,
                          tool_calls=[ToolCall('x', 'listen', {})]))
         bot._drain_results()
@@ -1561,13 +1803,12 @@ class HandleResultTest(unittest.TestCase):
         bot._dispatch_walk_result()
         job = bot._jobs.get_nowait()
         self.assertEqual(job.kind, 'walk_result')
-        self.assertEqual(job.messages[-1],
-                         {'role': 'user', 'content': 'You arrived at (1,0).'})
-        self.assertIn('movement already attempted', job.messages[0]['content'])
-        self.assertIn('Walk over and talk to Sorfina', job.messages[0]['content'])
-        self.assertIn('- You arrived at (1,0).', job.messages[0]['content'])
+        self.assertEqual(job.messages[-1]['role'], 'user')
+        self.assertIn('You arrived at (1,0).', job.messages[-1]['content'])
+        self.assertIn('Walk over and talk to Sorfina', job.messages[-1]['content'])
+        self.assertIn('Do not repeat the walk', job.messages[0]['content'])
         self.assertIn('call `npc`', job.messages[0]['content'])
-        self.assertIn('Sorfina', job.messages[0]['content'])
+        self.assertNotIn('Sorfina', job.messages[0]['content'])
         self.assertEqual([t['function']['name'] for t in job.tools], ['npc'])
         bot._dispatch_walk_result()
         self.assertTrue(bot._jobs.empty())
@@ -1584,7 +1825,7 @@ class HandleResultTest(unittest.TestCase):
         bot.client._advance_path()
         bot._dispatch_walk_result()
         job = bot._jobs.get_nowait()
-        self.assertEqual(job.messages[-1]['content'], 'You could not reach (1,0).')
+        self.assertIn('You could not reach (1,0).', job.messages[-1]['content'])
         self.assertIsNone(job.tools)
 
     def _begin_route(self, allow=None, extra_calls=()):
@@ -1645,13 +1886,15 @@ class HandleResultTest(unittest.TestCase):
         self.assertEqual(job.rounds, 1)
         self.assertIn('(51, 50)', job.messages[-2]['content'])
 
-    def test_route_waits_between_steps_and_new_request_cancels_the_path(self):
+    def test_route_waits_between_steps_until_model_cancels_the_path(self):
         bot = self._begin_route(extra_calls=[
             ToolCall('again', 'walk', {'x': 1, 'y': 0}),
             ToolCall('exits', 'reachable_exits', {}),
         ])
         self.assertTrue(bot._jobs.empty())
         bot._queue_text('w:Alice', 'whisper', 'Alice', 'stop')
+        self.assertEqual(bot.client._path_goal, (2, 0))
+        self._chat_reply(bot, 'cancel_action', {'action': 'walk'})
         self.assertIsNone(bot._walk_turn)
         self.assertIsNone(bot.client._path_goal)
 
@@ -1720,6 +1963,7 @@ class HandleResultTest(unittest.TestCase):
                     self.assertIsNone(job.tools)
                 if case == 'stale':
                     bot._queue_text('w:Alice', 'whisper', 'Alice', 'stop')
+                    self._chat_reply(bot, 'cancel_action', {'action': 'walk'})
                 with patch.object(bot.client, 'whisper') as whisper:
                     if case == 'timeout':
                         self._route_reply(bot, job, error='timeout')
@@ -1939,7 +2183,8 @@ class HandleResultTest(unittest.TestCase):
         job = bot._jobs.get_nowait()
         self.assertEqual(job.kind, 'npc_range')
         self.assertIn('You were too far from Guide', job.messages[-1]['content'])
-        self.assertIn('Ask about the cave', job.messages[0]['content'])
+        self.assertNotIn('Ask about the cave', job.messages[0]['content'])
+        self.assertIn('Ask about the cave', job.messages[-1]['content'])
         self.assertEqual([tool['function']['name'] for tool in job.tools], ['walk'])
         self.assertFalse(bot.client.npc_dialog_open)
         self.assertFalse(bot._relogin)
@@ -2242,7 +2487,7 @@ class HandleResultTest(unittest.TestCase):
         job = bot._slow_jobs.get_nowait()
         self.assertEqual(job.kind, 'chime')
         # The mention line is not part of the chatter prompt.
-        self.assertEqual(job.messages[-1]['content'],
+        self.assertEqual(job.messages[-1]['content'].split('\n\n')[-1],
                          'Rill-: anyone selling apples?')
         # Even when the timer is due, silence must not replay old lines.
         bot._chime_at = 0.0
@@ -2252,7 +2497,8 @@ class HandleResultTest(unittest.TestCase):
             block_id=5, message='Rill- : found some!'))
         bot._chime_at = 0.0
         bot._dispatch_chime()
-        self.assertEqual(bot._slow_jobs.get_nowait().messages[-1]['content'],
+        latest = bot._slow_jobs.get_nowait().messages[-1]['content']
+        self.assertEqual(latest.split('\n\n')[-1],
                          'Rill-: found some!')
         # A chime reply is plain public speech, no sender prefix.
         res = self._text_result(reply='I have apples!',

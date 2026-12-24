@@ -1,6 +1,5 @@
-"""Shop requests bound to a single player order and server price list."""
+"""Shop decisions bound to a single transaction and server price list."""
 
-import re
 from dataclasses import dataclass, field
 
 from tmw_mcp.items import item_name
@@ -38,9 +37,11 @@ def shop_spec(action):
                        'and commits at the server price. Browse first if price matters.')
     else:
         props['count'] = {'type': 'integer', 'minimum': 1, 'maximum': 65535}
-        required += ['item', 'count']
-        description = (f'{action.capitalize()} the exact item and quantity explicitly '
-                       'requested by the player. For vague requests only browse prices.')
+        props['max_total_gp'] = {'type': 'integer', 'minimum': 0, 'description':
+                                 'Most gold you are willing to spend on the whole purchase.'}
+        required += ['item', 'count', 'max_total_gp']
+        description = ('Call alone if you decide to buy something for yourself. Set your own '
+                       'total budget. Use browse_shop to check prices without spending.')
     return {'name': action, 'description': description, 'parameters': {
         'type': 'object', 'properties': props, 'required': required,
         'additionalProperties': False}}
@@ -60,6 +61,7 @@ class Shop:
     phase: str = 'approach'
     deadline: float = 0
     slots: dict = field(default_factory=dict)
+    pending_prices: list | None = None
     quote: str = ''
     item_id: int = 0
     min_unit_gp: int = 0
@@ -162,22 +164,3 @@ def plan_slots(matches, count, limit):
 def matches_item(selector, name, item_id):
     return (selector.strip() == str(item_id) or
             ''.join(selector.casefold().split()) == ''.join(name.casefold().split()))
-
-
-def authorized_limit(action, text, char_name, item, count, shop, limit):
-    """Match a whole directive, not item names or prices invented by the model."""
-    if type(count) is not int or not 1 <= count <= 65535 or not item:
-        return None
-    text = re.sub(r'^' + re.escape(char_name) + r'\b[\s,:!]*', '', text.strip(), flags=re.I)
-    words = ('one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten')
-    qty = str(count) + ('|' + words[count - 1] if count <= len(words) else '')
-    if count == 1:
-        qty += '|a|an'
-    noun = re.escape(item) + ('s?' if count != 1 and not item.endswith('s') else '')
-    pattern = (rf'(?:please\s+)?{action}\s+(?:{qty})\s+{noun}'
-               rf'(?:\s+(?:from|to|at)\s+{re.escape(shop)})?'
-               r'(?:\s+for (?:at most|up to) ([0-9]{1,9}) (?:gp|gold)(?: total)?)?[.!]?')
-    m = re.fullmatch(pattern, text, re.I)
-    if not m or (m[1] and action != 'buy'):
-        return None
-    return min(limit, int(m[1])) if m[1] else limit

@@ -28,7 +28,7 @@ def storage_spec(action):
                                     {'type': 'string', 'enum': ['all']}]}
         required = ['count']
         direction = 'into open storage' if action == 'deposit' else 'from open storage into inventory'
-        description = (f'Move items {direction} only for a player request. Call once with '
+        description = (f'If you choose to move items {direction}, call once with '
                        'item and the total count or "all" across slots. Use index for a '
                        'specific slot. If given, item must match it. Never moves GP.')
     return {'name': action, 'description': description, 'parameters': {

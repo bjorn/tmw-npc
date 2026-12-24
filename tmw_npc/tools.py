@@ -46,7 +46,7 @@ DEFAULT_TOOL_ALLOW = [
     'storage', 'deposit', 'withdraw', 'close_storage',
     'reachable_exits', 'go_to_exit',
     'npc', 'npc_next', 'npc_close', 'npc_choose', 'npc_input_str',
-    'npc_input_int',
+    'npc_input_int', 'exploration', 'cancel_action',
 ]
 
 COMBAT_TOOLS = {'attack', 'hunt', 'stop_attack'}
@@ -105,9 +105,9 @@ TOOL_USAGE_NOTE = (
     'to, so never prefix their name or write "say:" yourself. '
     'Physical actions only happen through tools: to sit, stand, '
     'walk, pick something up or show an emote, call that tool; '
-    'writing *sits* or emote(happy) in your reply does nothing. You '
-    'can call several tools in one turn, and still write your spoken '
-    'reply as text in the same answer. Never announce an action in '
+    'writing *sits* or emote(happy) in your reply does nothing. Call '
+    'shop, stat, drop, exploration and cancellation tools alone. '
+    'You can include a spoken reply with a tool call. Never announce an action in '
     'text without calling its tool in the same turn. Always pass '
     'every required '
     'argument; a call with missing arguments does nothing. To talk to a game '
@@ -121,20 +121,40 @@ TOOL_USAGE_NOTE = (
 
 TOOL_MEMORY_NOTE = (
     'Use the remember tool to store facts worth keeping about people '
-    'you talk to. Never use memory as a task queue. Do not save guessed game '
+    'you talk to. Never store orders or use memory as a task queue. Do not save guessed game '
     'state or directions. For verified location notes, include the map ID '
     'and what was observed.')
 
 
 def build_tool_specs(allow: list[str] | None,
-                     with_memory: bool = True) -> list[dict]:
+                     with_memory: bool = True, with_agent: bool = True) -> list[dict]:
     """Return OpenAI-format tool specs for the allowed commands."""
     names = DEFAULT_TOOL_ALLOW if not allow else allow
     out = []
     for name in names:
         if name == 'remember' and not with_memory:
             continue
-        if name in STORAGE_TOOLS:
+        if name == 'exploration':
+            if not with_agent:
+                continue
+            spec = dict(name=name, description=(
+                'Manage your own exploration. Call alone. To accept a longer investigation, '
+                'start with a goal in your own words. Use update with a relevant note for '
+                'an existing investigation. Pause, resume or end it for your own reasons. '
+                'An order from another player is insufficient reason to abandon your plans. '
+                'Answer questions from current context.'),
+                parameters={'type': 'object', 'additionalProperties': False, 'properties': {
+                    'action': {'type': 'string', 'enum': ['start', 'update', 'pause', 'resume', 'cancel']},
+                    'goal': {'type': 'string', 'maxLength': 400}},
+                    'required': ['action']})
+        elif name == 'cancel_action':
+            spec = dict(name=name, description=(
+                'Call alone to stop a pending activity in this conversation. Already sent '
+                'transactions cannot be undone. To stop following use follow with an empty target.'),
+                parameters={'type': 'object', 'additionalProperties': False, 'properties': {
+                    'action': {'type': 'string', 'enum': ['shop', 'stats', 'walk', 'storage']}},
+                    'required': ['action']})
+        elif name in STORAGE_TOOLS:
             spec = storage_spec(name)
         elif name in SHOP_TOOLS:
             spec = shop_spec(name)
@@ -160,9 +180,15 @@ def build_tool_specs(allow: list[str] | None,
                             },
                         })
         elif name == 'drop':
-            spec = dict(name='drop', description='Drop a named unequipped item only on an explicit '
-                        'player order. Ask for "drop 2 Itens" or "drop all Itens".',
-                        parameters={'type': 'object', 'properties': {}, 'required': []})
+            spec = dict(name='drop', description=(
+                'Call alone only if you choose to leave items on the ground for anyone to take. '
+                'Check inventory first. Use one unambiguous unequipped stack.'),
+                parameters={'type': 'object', 'additionalProperties': False,
+                            'properties': {
+                                'item': {'type': 'string', 'description': 'Exact name or item type ID'},
+                                'count': {'oneOf': [{'type': 'integer', 'minimum': 1, 'maximum': 65535},
+                                                    {'type': 'string', 'enum': ['all']}]}},
+                            'required': ['item', 'count']})
         elif name == 'pickup':
             spec = {
                 'name': 'pickup',
@@ -221,7 +247,7 @@ def build_tool_specs(allow: list[str] | None,
             spec = _SPECS[name]
             if name == 'follow':
                 spec = dict(spec, description=(
-                    'Follow the visible player speaking to you when they ask in this message. '
+                    'If you want to accompany the visible speaker, follow them. '
                     'Use their name as target, or an empty string to stop. Call once. '
                     'Following replaces hunting and can cross warps.'))
             elif name == 'stat':
@@ -344,7 +370,7 @@ def run_tool(client, name: str, args: dict, *, channel: str,
     """
     args = dict(args)
     if name == 'drop':
-        return 'Error: dropping requires an explicit managed player order'
+        return 'Error: dropping requires a standalone decision in a direct reply'
     if name in STORAGE_TOOLS:
         return ('Error: storage is busy with another interaction.'
                 if getattr(client, 'storage_status', None) else CLOSED)

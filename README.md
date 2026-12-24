@@ -36,9 +36,11 @@ beyond the Python standard library.
   whether any requested pickup succeeds. During a hunt, the client waits
   at least half a second between pickup requests and skips vanished drops
   to avoid flooding the server when loot piles up.
-- Replies are OpenAI-style tool calls dispatched onto tmw-mcp's
-  shared command layer (`tmw_mcp.commands`), so the character can act
-  (say, emote, sit, walk, ...) instead of only sending text.
+- All addressed chat goes to the model. Inferious can accept a suggestion,
+  ask a question, decline or do something else. Neither a player's words
+  nor his own reply text trigger game actions. Only structured tool calls
+  can act on a suggestion. The client checks each call before using
+  tmw-mcp's shared command layer (`tmw_mcp.commands`).
 - A `remember` tool writes durable facts to a JSON file; per-sender
   memories are injected into prompts so context survives restarts.
 - The LLM call runs on a worker thread; the game loop stays
@@ -55,21 +57,20 @@ means no model call. A walk
 resumes on arrival or failure, not when the movement request is sent. NPC
 text is retained as an observation, not as a new instruction.
 
-You can give this same loop a goal: **"Inferious, find out what Vincent
-wants"** or **"Inferious, task: ask Vincent about his missing items"**.
-Ordinary chat and other direct action requests keep their existing handlers.
-New player input takes priority over a planner decision and interrupts its
-walk. A player investigation parks the idle goal; finishing or canceling it
-allows that goal to resume after a fresh state check. Use `task status`,
-`cancel task`, `stop exploring`, or `resume exploration` in addressed chat or
-a whisper. `stop exploring` persists until resumed.
+A player might ask "Inferious, could you find out what Vincent wants?"
+Inferious decides whether to take it on. The `exploration` tool can start
+or update an investigation, pause or resume exploration, or end a task.
+An accepted investigation sets aside the idle goal until the investigation
+ends. A new message alone does not interrupt a walk or change the goal.
+Private investigations stay in the original conversation.
 
 The planner waits for matching receipts and combat or movement outcomes;
 submitting a pickup or attack is not proof of a drop or kill. Quest goals
 survive travel and restart. Ordinary NPC menus use the same bounded dialog
-validator as requested interactions. Dedicated shop transactions and stat
-allocation retain their direct-request controls. A task stops after repeated
-failures or forty decisions. Random wandering is suspended during a task.
+validator as other interactions. The planner can browse shops. Trading
+and stat allocation require a decision in a direct conversation. A task
+stops after repeated failures or forty decisions. Random wandering is
+suspended during a task.
 
 Set `agent_enabled` to false to disable the loop, or adjust `agent_idle_seconds`.
 `agent_file` defaults to `memory_file` plus `.agent.json`; an empty string
@@ -175,10 +176,9 @@ See `npc-config.example.json` for every option. Highlights:
   with the original request, so the bot can open a requested NPC
   dialog after arriving.
   Needs tmw-mcp 0.1.4 or newer (for `tmw_mcp.commands`).
-- Say "Inferious, follow me" while visible or whisper "follow me".
-  Inferious tracks the requesting player between messages, including
-  through a warp if he sees them leave from a known warp tile. Say
-  "Inferious, stop following me" or whisper "stop following" to stop.
+- If Inferious chooses to accompany a visible speaker, `follow` tracks
+  them between messages, including through a warp if he sees them leave
+  from a known warp tile. An empty target ends following.
   Losing sight of the player for ten seconds also ends following.
   A new walk, combat action or NPC interaction takes priority.
 - `use` activates one carried usable item by exact `name` or inventory `index`
@@ -188,32 +188,33 @@ See `npc-config.example.json` for every option. Highlights:
   can decline, discuss his build, or choose an attribute and target. The
   controller checks the cost and waits for each confirmed increase. The
   model receives one final outcome to report, not one turn per level.
-  `cancel stats` stops future increases, not a packet already sent.
+- With `cancel_action` Inferious can stop further stat increases, a trip,
+  a storage session or a shop visit in the same conversation. It cannot
+  undo a transaction already sent to the server.
 - Ask Inferious what's in storage, to put something away or to get it
   back. The model can open a chest or use an NPC's item storage menu.
   While storage is open it can inspect `inventory` and `storage`, then
   `deposit` or `withdraw` by item name, type ID or source slot.
-  "Inferious, store 28 Jeans Shorts" takes one tool call. The client
-  checks the requested quantity, skips equipped gear and waits for
+  Storing 28 Jeans Shorts takes one `deposit` call. The client
+  checks the quantity, skips equipped gear and waits for
   confirmation of each slot before moving the next. If a transfer
   stalls or a source slot changes, it stops and reports progress.
   Use `index` to restrict the transfer to one inventory or storage slot.
   `close_storage` returns to the NPC if the dialogue continues.
   This needs a `tmw-mcp` checkout with storage support.
-- "Inferious, drop 2 Itens" or "drop all Itens" drops from a single
-  unequipped stack on an explicit player order. Item type IDs work too.
-  This puts items on the ground for anyone to take, not into a player's
-  inventory. A missing inventory acknowledgement is never retried.
-- Inventory distinguishes slot numbers from item type IDs. Questions such
-  as "what is the item ID of Boots?" and "how many Diamond Powders do you
-  have?" use the current full inventory, not the short prompt preview.
+- If Inferious decides to leave items on the ground, `drop` takes a count
+  or `all` from a single unequipped stack by item name or type ID. Anyone
+  can pick them up. A missing inventory acknowledgement is never retried.
+- Inventory distinguishes slot numbers from item type IDs. Inferious
+  can check the full `inventory` for names, type IDs and quantities
+  missing from the short prompt preview.
 - `reachable_exits` lists warp tiles reachable on the current map,
   with labels, destination maps, and arrival coordinates when the
   installed game client and map data provide them. `go_to_exit` walks
   to one without crossing another warp. After the server confirms the
   landing, Inferious can continue the trip using the exits reachable
-  from that tile, even on another floor of the same map. A new request,
-  a repeated landing or six warps ends the route. Both tools require
+  from that tile, even on another floor of the same map. A repeated
+  landing or six warps ends the route. Both tools require
   a tmw-mcp build that includes them. Version 0.1.4 lacks these tools.
 - `npc` opens dialog with a visible NPC during a direct reply. The bot
   also handles server-triggered dialog during requested walks. Each new
@@ -226,21 +227,19 @@ See `npc-config.example.json` for every option. Highlights:
   recent lines, numbered menu options, and the labels of selected
   answers, along with received items, walk outcomes, and other game events.
 - `browse_shop` shows prices from a visible shopkeeper, without trading.
-  Purchases still require an explicit order such as "Inferious, buy two
-  Cactus Drinks from Lena for at most 80 gp total".
-  The bot approaches the NPC and checks its current offer. Purchases cannot
-  exceed `shop_max_purchase_gp` (default 500 per order) or the player's
-  stated ceiling. "Inferious, sell 28 Jeans Shorts to the Waitress" sends
-  one order for the requested quantity across unequipped slots. The
-  `sell` tool opens the shop and checks the price for every selected slot.
-  For one of several copies, ask for a specific slot, such as "sell the
-  knife in slot 6". If both `item` and `index` are given, they must match.
+  For `buy`, Inferious chooses a quantity and a total budget in
+  `max_total_gp`. The client checks the live offer against that budget,
+  his balance and `shop_max_purchase_gp` (default 500 per purchase).
+  It does not extract a spending limit from chat.
+  The `sell` tool can sell 28 Jeans Shorts in one order across unequipped
+  slots. It opens the shop and checks the price for every selected slot.
+  An `index` limits the sale to one slot. If both `item` and `index`
+  are given, they must match.
   Shops can be used across a counter within the server interaction range.
   Display names, compact names such as `DiamondPowder`, and numeric item
-  IDs can select an offer. A player's suggestion to sell goes to the
-  model, not a command parser. Inferious can keep the item, check prices,
-  or make a sale himself without asking the player to confirm. He chooses
-  a quantity (or `all` matching copies) and can set a minimum unit price.
+  IDs can select an offer. Inferious can keep an item, check prices or
+  sell a quantity (or `all` matching copies) with an optional minimum
+  unit price.
   Inventory and shop sell-price previews mark items flagged `sellProtected`
   in client data with `[do not sell]`. This advises Inferious to keep them;
   it is not a server-enforced ban.
@@ -258,8 +257,8 @@ See `npc-config.example.json` for every option. Highlights:
   recognizes returning people. Set `memory_file` to `""` to disable.
 - `afterthought`, `afterthought_delay`, `afterthought_timeout`: after
   this many idle seconds following an ordinary chat reply, a read-only
-  reflection can add an observation. Explicit action requests do not
-  trigger one, and new input supersedes even an in-flight reflection.
+  reflection can add an observation. Replies that use tools skip this
+  step. New input supersedes even an in-flight reflection.
 - `wander`, `wander_radius`, `wander_min_interval`,
   `wander_max_interval`: ambient movement around the most recent login or warp.
 - `ignore_senders`: names that never get a reply.

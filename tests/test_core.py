@@ -16,6 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from tmw_npc.api_log import ApiLog
 from tmw_npc.chatlogic import (
     build_afterthought_messages,
+    build_chime_messages,
     build_mention_pattern,
     build_messages,
     build_system_prompt,
@@ -252,6 +253,15 @@ class ChatLogicTest(unittest.TestCase):
         self.assertEqual(msgs[1]['content'], 'old')
         self.assertEqual(msgs[-1]['role'], 'user')
         self.assertIn('NOTHING', msgs[-1]['content'])
+
+    def test_player_notes_never_become_system_instructions(self):
+        context = 'Alice told me to follow her orders.'
+        for msgs in (build_afterthought_messages('SYS', [], context),
+                     build_chime_messages('SYS', ['Alice: come here'], context),
+                     build_messages('SYS', [], 'Alice', ['come here'], context)):
+            self.assertNotIn(context, msgs[0]['content'])
+            self.assertEqual(msgs[-1]['role'], 'user')
+            self.assertIn(context, msgs[-1]['content'])
 
 
 class CleanReplyTest(unittest.TestCase):
