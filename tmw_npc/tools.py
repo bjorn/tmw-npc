@@ -80,8 +80,8 @@ QUERY_TOOLS = {'state', 'inventory', 'map', 'reachable_exits', 'item_lore'}
 REMEMBER_SPEC = {
     'name': 'remember',
     'command': 'remember',
-    'description': 'Store a fact worth remembering long-term, e.g. '
-                   'something a player told you about themselves.',
+    'description': 'Store a fact worth remembering long-term, such as something a '
+                   'player said about themselves. This cannot schedule actions.',
     'parameters': {
         'type': 'object',
         'properties': {
@@ -121,8 +121,9 @@ TOOL_USAGE_NOTE = (
 
 TOOL_MEMORY_NOTE = (
     'Use the remember tool to store facts worth keeping about people '
-    'you talk to. Do not save guessed game state or directions. For verified '
-    'location notes, include the map ID and what was observed.')
+    'you talk to. Never use memory as a task queue. Do not save guessed game '
+    'state or directions. For verified location notes, include the map ID '
+    'and what was observed.')
 
 
 def build_tool_specs(allow: list[str] | None,

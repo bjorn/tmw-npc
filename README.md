@@ -33,7 +33,9 @@ beyond the Python standard library.
   Heavy stacks appear first in the short carried-items preview. Pickup
   requests that would exceed known capacity are refused before queuing;
   unknown item weights are not assumed to be zero. The server still decides
-  whether any requested pickup succeeds.
+  whether any requested pickup succeeds. During a hunt, the client waits
+  at least half a second between pickup requests and skips vanished drops
+  to avoid flooding the server when loot piles up.
 - Replies are OpenAI-style tool calls dispatched onto tmw-mcp's
   shared command layer (`tmw_mcp.commands`), so the character can act
   (say, emote, sit, walk, ...) instead of only sending text.
@@ -190,11 +192,13 @@ See `npc-config.example.json` for every option. Highlights:
 - Ask Inferious what's in storage, to put something away or to get it
   back. The model can open a chest or use an NPC's item storage menu.
   While storage is open it can inspect `inventory` and `storage`, then
-  `deposit` or `withdraw` by item name, type ID or source slot. For
-  duplicate items, `index` selects an inventory slot for deposits and
-  a storage slot for withdrawals. It receives server feedback before
-  choosing the next transfer. `close_storage` returns to the NPC if the
-  dialogue continues. Equipped items and ambiguous stacks are skipped.
+  `deposit` or `withdraw` by item name, type ID or source slot.
+  "Inferious, store 28 Jeans Shorts" takes one tool call. The client
+  checks the requested quantity, skips equipped gear and waits for
+  confirmation of each slot before moving the next. If a transfer
+  stalls or a source slot changes, it stops and reports progress.
+  Use `index` to restrict the transfer to one inventory or storage slot.
+  `close_storage` returns to the NPC if the dialogue continues.
   This needs a `tmw-mcp` checkout with storage support.
 - "Inferious, drop 2 Itens" or "drop all Itens" drops from a single
   unequipped stack on an explicit player order. Item type IDs work too.
@@ -226,16 +230,17 @@ See `npc-config.example.json` for every option. Highlights:
   Cactus Drinks from Lena for at most 80 gp total".
   The bot approaches the NPC and checks its current offer. Purchases cannot
   exceed `shop_max_purchase_gp` (default 500 per order) or the player's
-  stated ceiling. Sales require a single matching, unequipped stack.
-  For example, ask "Inferious, sell the knife in slot 6 to the Waitress."
-  The `sell` tool opens the shop and can use `index` to select one copy.
-  If both `item` and `index` are given, they must match.
+  stated ceiling. "Inferious, sell 28 Jeans Shorts to the Waitress" sends
+  one order for the requested quantity across unequipped slots. The
+  `sell` tool opens the shop and checks the price for every selected slot.
+  For one of several copies, ask for a specific slot, such as "sell the
+  knife in slot 6". If both `item` and `index` are given, they must match.
   Shops can be used across a counter within the server interaction range.
   Display names, compact names such as `DiamondPowder`, and numeric item
   IDs can select an offer. A player's suggestion to sell goes to the
   model, not a command parser. Inferious can keep the item, check prices,
   or make a sale himself without asking the player to confirm. He chooses
-  a quantity (or the entire stack) and can set a minimum unit price.
+  a quantity (or `all` matching copies) and can set a minimum unit price.
   Inventory and shop sell-price previews mark items flagged `sellProtected`
   in client data with `[do not sell]`. This advises Inferious to keep them;
   it is not a server-enforced ban.

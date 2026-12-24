@@ -608,6 +608,122 @@ class HandleResultTest(unittest.TestCase):
         receive(0xf2, 'HH', 0, 500)
         return bot, sent, receive
 
+    def _shorts(self, client, slots, *, storage=False):
+        code = 0xa6 if storage else 0xa4
+        data = struct.pack('<HH', code, 4 + 20 * len(slots)) + b''.join(
+            struct.pack('<HHB15x', idx, 610, 5) for idx in slots)
+        client._handle_packet(parse_packet(code, data))
+
+    @patch('tmw_npc.storage.item_name', side_effect={610: 'Jeans Shorts', 727: 'Iten'}.__getitem__)
+    def test_one_storage_decision_moves_28_pairs_and_waits_for_each_slot(self, _):
+        bot, sent, receive = self._open_storage()
+        self._shorts(bot.client, range(30, 60))
+        bot.client.inventory[31].equipped = 1
+        self._storage_call(bot, 'deposit', item='Jeans Shorts', count=28)
+        slots = [idx for idx in range(30, 59) if idx != 31]
+        for destination, idx in enumerate(slots, 1):
+            bot._dispatch_dialog()
+            self.assertTrue(bot._jobs.empty())
+            self.assertEqual(len(sent), destination + 1)
+            self.assertEqual(sent[-1], struct.pack('<HHI', 0xf3, idx, 1))
+            receive(0xf4, 'HIH11x', destination, 1, 610)
+            receive(0xf2, 'HH', destination, 500)
+            bot._dispatch_dialog()
+            self.assertEqual(len(sent), destination + 1)
+            receive(0xaf, 'HH', idx, 1)
+        self.assertEqual(set(bot.client.inventory), {27, 31, 59})
+        self.assertEqual(len(bot.client.storage), 28)
+        self.assertEqual(bot._dialog.steps, 1)
+        job = self._storage_call(bot, 'close_storage')
+        self.assertIn('Deposited 28 x Jeans Shorts from 28 inventory slots.',
+                      job.messages[-1]['content'])
+
+    @patch('tmw_npc.storage.item_name', return_value='Jeans Shorts')
+    def test_withdraw_all_waits_for_the_matching_storage_slot(self, _):
+        bot, sent, receive = self._open_storage()
+        self._shorts(bot.client, (8, 3, 5), storage=True)
+        self._storage_call(bot, 'withdraw', item='610', count='all')
+        for i, idx in enumerate((3, 5, 8), 1):
+            bot._dispatch_dialog()
+            self.assertEqual(sent[-1], struct.pack('<HHI', 0xf5, idx, 1))
+            self.assertEqual(len(sent), i + 1)
+            receive(0xf6, 'HI', idx, 1)
+            receive(0xf6, 'HI', idx, 1)
+        job = self._storage_call(bot, 'close_storage')
+        self.assertIn('Withdrew 3 x Jeans Shorts from 3 storage slots.', job.messages[-1]['content'])
+
+    @patch('tmw_npc.storage.item_name', return_value='Jeans Shorts')
+    def test_bulk_deposit_preflights_quantity_item_and_capacity(self, _):
+        bot, sent, receive = self._open_storage()
+        self._shorts(bot.client, (30, 31, 32))
+        bot.client.inventory[31].equipped = 1
+        for args in (dict(item='610', count=3), dict(item='610', count=True),
+                     dict(index=30, count=2), dict(item='Jeans Shorts', count=2)):
+            self._storage_call(bot, 'deposit', **args)
+            self.assertIsNone(bot._dialog.storage.pending)
+        receive(0xf2, 'HH', 499, 500)
+        self._storage_call(bot, 'deposit', item='610', count=2)
+        self.assertEqual(len(sent), 1)
+        self.assertIn('storage slots', bot._dialog.storage.results[-1])
+
+    @patch('tmw_npc.storage.item_name', return_value='Jeans Shorts')
+    def test_bulk_deposit_stops_on_changed_slot_interruption_or_missing_receipt(self, _):
+        for change in ('replaced', 'equipped', 'interrupted', 'timeout', 'closed'):
+            with self.subTest(change=change):
+                bot, sent, receive = self._open_storage()
+                self._shorts(bot.client, (30, 31, 32))
+                self._storage_call(bot, 'deposit', item='610', count='all')
+                receive(0xf4, 'HIH11x', 1, 1, 610)
+                receive(0xaf, 'HH', 30, 1)
+                if change == 'replaced':
+                    bot.client.inventory[31].name_id = 777
+                elif change == 'equipped':
+                    bot.client.inventory[31].equipped = 1
+                elif change == 'interrupted':
+                    bot._queue_text('w:Alice', 'whisper', 'Alice', 'Please stop.')
+                elif change == 'timeout':
+                    bot._dispatch_dialog()
+                    receive(0xf4, 'HIH11x', 1, 1, 610)
+                    receive(0xaf, 'HH', 30, 1)
+                    bot._dialog.deadline = 0
+                if change != 'closed':
+                    bot._dispatch_dialog()
+                    self.assertEqual(sent[-1], b'\xf7\x00')
+                receive(0xf8)
+                report = bot._jobs.get_nowait().messages[-1]['content']
+                self.assertIn('Deposited 1 x Jeans Shorts from inventory slot 30.', report)
+                self.assertEqual('Unconfirmed deposit' in report, change == 'timeout')
+                requests = [p for p in sent if p[:2] == b'\xf3\x00']
+                self.assertEqual(len(requests), 2 if change == 'timeout' else 1)
+
+    def test_bulk_deposit_interrupted_while_waiting_for_server(self):
+        for reason in ('warp', 'death', 'stop'):
+            with self.subTest(reason=reason):
+                bot, sent, receive = self._open_storage()
+                client = bot.client
+                self._shorts(client, (30, 31))
+                self._storage_call(bot, 'deposit', item='610', count=2)
+                with self.assertRaises(ValueError):
+                    bot._dialog.storage.request(client, 'deposit', {'index': 31, 'count': 1})
+                receive(0xf4, 'HIH11x', 1, 1, 610)
+                if reason == 'warp':
+                    bot.handle_event(*client._handle_packet(ChangeMap('other', 1, 0)))
+                elif reason == 'death':
+                    bot.handle_event(*client._handle_packet(BeingRemove(client.account_id, reason=1)))
+                else:
+                    bot._queue_text('w:Alice', 'whisper', 'Alice', 'Please stop.')
+                receive(0xaf, 'HH', 30, 1)
+                bot._dispatch_dialog()
+                if reason != 'warp':
+                    self.assertTrue(bot._dialog.storage.closing)
+                    receive(0xf8)
+                    report = bot._jobs.get_nowait().messages[-1]['content']
+                    self.assertIn('Deposited 1 x ', report)
+                    self.assertIn('Remaining transfers cancelled.', report)
+                self.assertIsNone(bot._dialog)
+                self.assertEqual([p for p in sent if p[:2] == b'\xf3\x00'],
+                                 [struct.pack('<HHI', 0xf3, 30, 1)])
+
     @patch('tmw_npc.storage.item_name', return_value='Iten')
     def test_storage_multiple_transfers_and_server_feedback(self, _):
         bot, sent, receive = self._open_storage()
@@ -1038,7 +1154,8 @@ class HandleResultTest(unittest.TestCase):
                 elif change == 'short':
                     inventory[2].amount = 2
                 elif change == 'ambiguous':
-                    inventory[3] = inventory[2]
+                    # The same display name can refer to two different item types.
+                    inventory[3] = SimpleNamespace(name_id=777, amount=4, equipped=0)
                     bot._shop.slots[3] = inventory[3].name_id
                 with patch('tmw_npc.shops.item_name', return_value='Potion'):
                     bot.handle_event('shop_sell_list', SimpleNamespace(
@@ -1051,6 +1168,56 @@ class HandleResultTest(unittest.TestCase):
                     self.assertIn('Server rejected sell', bot._recent_events[-1])
                 else:
                     self.assertFalse(orders)
+
+    @patch('tmw_npc.shops.item_name', return_value='Jeans Shorts')
+    def test_sell_multiple_unequipped_copies_in_one_order(self, _):
+        for count, wanted in ((28, 28), (14, 14), ('all', 29)):
+            with self.subTest(count=count):
+                bot, c, sent, npc_id = self._planning_bot()
+                self._shorts(c, range(30, 60))
+                c.inventory[31].equipped = 1
+                args = {'shop': 'Vincent', 'item': 'Jeans Shorts', 'count': count}
+                bot._handle_result(self._text_result(
+                    reply='', user_text=f'sell {count} Jeans Shorts',
+                    tool_calls=[ToolCall('sell', 'sell', args)]))
+                bot.handle_event('shop_choice', SimpleNamespace(npc_id=npc_id))
+                prices = struct.pack('<HH', 0xc7, 304) + b''.join(
+                    struct.pack('<HII', idx, 1, idx) for idx in reversed(range(30, 60)))
+                for _ in range(2):
+                    bot.handle_event(*c._handle_packet(parse_packet(0xc7, prices)))
+                slots = [idx for idx in range(30, 60) if idx != 31][:wanted]
+                order = struct.pack('<HH', 0xc9, 4 + 4 * wanted) + b''.join(
+                    struct.pack('<HH', idx, 1) for idx in slots)
+                self.assertEqual(sent[2:], [order])
+                self.assertFalse(bot._recent_events)
+                bot.handle_event('shop_sell_result', SimpleNamespace(fail=0))
+                self.assertIn(f'Sold {wanted} x Jeans Shorts from {wanted} slots '
+                              f'for {sum(slots)} gp at Vincent.', bot._sale_record())
+
+    def test_sell_splits_the_last_stack_and_rechecks_every_offer(self):
+        for change in ('ok', 'missing', 'replaced', 'equipped', 'cheap', 'duplicate', 'short'):
+            with self.subTest(change=change):
+                bot, sent = self._open_shop('sell', 'sell 6', distance=8, item='501',
+                                            count=6, min_unit_gp=10)
+                c = bot.client
+                c.inventory[4] = SimpleNamespace(name_id=501, amount=4, equipped=0)
+                bot.handle_event('shop_choice', SimpleNamespace(npc_id=110000001))
+                rows = [{'index': 4, 'price': 9 if change == 'cheap' else 10},
+                        {'index': 2, 'price': 11}]
+                if change == 'missing':
+                    rows.pop(0)
+                if change == 'duplicate':
+                    rows.append(rows[1])
+                if change == 'replaced':
+                    c.inventory[4].name_id = 777
+                if change == 'equipped':
+                    c.inventory[4].equipped = 1
+                if change == 'short':
+                    c.inventory[4].amount = 1
+                bot.handle_event('shop_sell_list', SimpleNamespace(items=rows))
+                orders = [p for p in sent if p[:2] == b'\xc9\x00']
+                expected = [struct.pack('<6H', 0xc9, 12, 2, 4, 4, 2)] if change == 'ok' else []
+                self.assertEqual(orders, expected)
 
     def test_sell_one_of_several_knives_by_inventory_slot(self):
         bot, client, packets, npc_id = self._planning_bot()

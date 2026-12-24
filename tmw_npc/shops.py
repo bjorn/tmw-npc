@@ -26,16 +26,16 @@ def shop_spec(action):
                        'or sell for inventory it will buy. Specify item to quote one item.')
     elif action == 'sell':
         props['index'] = {'type': 'integer', 'minimum': 2, 'description':
-                          'Inventory slot from inventory. Use this to choose between identical items.'}
+                          'Restrict the sale to this inventory slot. Omit for multiple slots.'}
         props['count'] = {'oneOf': [{'type': 'integer', 'minimum': 1, 'maximum': 65535},
                                     {'type': 'string', 'enum': ['all']}]}
         props['min_unit_gp'] = {'type': 'integer', 'minimum': 0, 'description':
                                 'Optional minimum acceptable price per item, checked before selling.'}
         required.append('count')
-        description = ('Sell only if you decide the sale makes sense. Call alone with item or '
-                       'index and a positive count or "all" for that slot. If you give both, '
-                       'the item must match the slot. This tool opens the shop itself. '
-                       'This commits the sale at the server price; browse first if price matters.')
+        description = ('Sell only if you decide the sale makes sense. Call once with item and '
+                       'the total count or "all" across unequipped copies. For one specific '
+                       'slot use index. If given, item must match it. This opens the shop '
+                       'and commits at the server price. Browse first if price matters.')
     else:
         props['count'] = {'type': 'integer', 'minimum': 1, 'maximum': 65535}
         required += ['item', 'count']
@@ -96,31 +96,67 @@ class Shop:
                  if self.side == 'sell' else f'{name}: {price}')
                 for name, price, key, item_id in offers[:12]) + (
                     '; ask about a specific item for more.' if len(offers) > 12 else '.')
+        if self.side == 'sell':
+            return self._sell(client, offers)
         if len(offers) != 1:
-            if self.side == 'sell':
-                slots = ', '.join(str(o[2]) for o in offers)
-                return f'{self.label}: multiple matches in slots {slots}. Choose one slot. No sale sent.'
             return f'{self.label}: ambiguous item or stack; no transaction sent.'
         name, price, key, self.item_id = offers[0]
-        if self.side == 'sell' and price < self.min_unit_gp:
-            return f'Not sold: {self.label} offers {price} gp per {name}, below {self.min_unit_gp} gp.'
-        if self.side == 'sell' and self.count == 'all':
-            self.count = client.inventory[key].amount
         if type(self.count) is not int or not 1 <= self.count <= 65535:
             return 'Invalid stack quantity; no transaction sent.'
         total = price * self.count
-        source = f' from slot {key}' if self.side == 'sell' else ''
-        self.quote = f'{self.count} x {name}{source} for {total} gp at {self.label}'
-        if self.side == 'buy' and (total > self.limit or total > client.player.zeny):
+        self.quote = f'{self.count} x {name} for {total} gp at {self.label}'
+        if total > self.limit or total > client.player.zeny:
             return f'Not purchased: {self.quote} exceeds the spending limit or balance.'
-        if self.side == 'sell' and client.inventory[key].amount < self.count:
-            return f'Not sold: insufficient inventory for {self.quote}.'
         self.phase = 'result'
-        if self.side == 'buy':
-            client.buy_items([(self.count, key)])
-        else:
-            client.sell_items([(key, self.count)])
+        client.buy_items([(self.count, key)])
         return None
+
+    def _sell(self, client, offers):
+        prices = {idx: price for _, price, idx, _ in offers}
+        if len(prices) != len(offers):
+            return f'{self.label}: duplicate slot in price list. No sale sent.'
+        matches = [(idx, client.inventory[idx]) for idx in prices]
+        try:
+            order = plan_slots(matches, self.count, 65535)
+        except ValueError as exc:
+            return f'{self.label}: {exc} No sale sent.'
+        name, _, _, self.item_id = offers[0]
+        lowest = min(prices[idx] for idx, _ in order)
+        if lowest < self.min_unit_gp:
+            return f'Not sold: {self.label} offers {lowest} gp per {name}, below {self.min_unit_gp} gp.'
+        total = sum(prices[idx] * amount for idx, amount in order)
+        self.count = sum(amount for _, amount in order)
+        source = f'slot {order[0][0]}' if len(order) == 1 else f'{len(order)} slots'
+        self.quote = f'{self.count} x {name} from {source} for {total} gp at {self.label}'
+        self.phase = 'result'
+        client.sell_items(order)
+        return None
+
+
+def plan_slots(matches, count, limit):
+    """Allocate an exact quantity across eligible slots of one item type."""
+    if not matches:
+        raise ValueError('No matching stack. Check the source slot and item.')
+    available = sum(item.amount for _, item in matches)
+    if count == 'all':
+        count = available
+    if type(count) is not int or not 1 <= count <= limit:
+        raise ValueError(f'Choose a quantity between 1 and {limit}.')
+    if len({item.name_id for _, item in matches}) != 1:
+        raise ValueError('Different item types match. Specify an item ID or slot.')
+    if count == 1 and len(matches) > 1:
+        slots = ', '.join(str(idx) for idx, _ in matches)
+        raise ValueError(f'Matches in slots {slots}. Pass one source index.')
+    if count > available:
+        raise ValueError(f'Only {available} available for the requested {count}.')
+    order = []
+    for idx, item in sorted(matches):
+        amount = min(count, item.amount)
+        order.append((idx, amount))
+        count -= amount
+        if not count:
+            break
+    return order
 
 
 def matches_item(selector, name, item_id):
