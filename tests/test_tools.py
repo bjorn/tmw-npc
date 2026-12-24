@@ -911,18 +911,23 @@ class HandleResultTest(unittest.TestCase):
         client._advance_path()
         self.assertEqual(packets, [struct.pack('<HI', 0x9f, 7)])
 
-    def test_direct_attack_promise_is_held_for_one_grounded_retry(self):
+    def test_player_verbs_do_not_override_the_models_reply(self):
+        for verb in ('attack', 'kill', 'hunt', 'stop hunting', 'walk', 'follow',
+                     'equip', 'drink', 'pick up', 'sit', 'stand', 'buy'):
+            with self.subTest(verb=verb):
+                bot = self._bot()
+                reply = "I'd rather stay here."
+                bot._handle_result(self._text_result(user_text=f'Npc, please {verb} now', reply=reply))
+                self.assertEqual(bot.client.calls, [('whisper', 'Alice', reply)])
+                self.assertTrue(bot._jobs.empty())
+
+    def test_can_choose_a_different_tool_from_the_requested_action(self):
         bot = self._bot()
-        res = self._text_result(reply="I'll attack now.", tools=bot.tools,
-                                user_text='Npc: please attack a maggot')
-        bot._handle_result(res)
-        self.assertFalse(bot.client.calls)
-        retry = bot._jobs.get_nowait()
-        self.assertEqual({t['function']['name'] for t in retry.tools}, {'hunt', 'attack'})
-        res.retries = retry.retries
-        bot._handle_result(res)
+        bot._handle_result(self._text_result(
+            user_text='Npc, attack that bat!', reply='I need to rest first.',
+            tool_calls=[ToolCall('rest', 'sit', {})]))
+        self.assertEqual(bot.client.calls, [('sit',), ('whisper', 'Alice', 'I need to rest first.')])
         self.assertTrue(bot._jobs.empty())
-        self.assertEqual(bot.client.calls[-1], ('whisper', 'Alice', "I haven't taken that action."))
 
     def test_follow_tracks_requester_through_warp_until_stopped(self):
         bot, client, packets, _ = self._planning_bot()
@@ -2079,17 +2084,18 @@ class HandleResultTest(unittest.TestCase):
         self.assertEqual(bot.client.calls, [])
         self.assertEqual(bot.histories, {})
 
-    def test_pseudo_tool_text_salvaged_after_retry(self):
+    def test_prose_can_never_execute_a_tool_even_after_retry(self):
+        for text in ('emote(speech) say You were born.', 'walk(5, 6)', 'pickup: Boots',
+                     '<tool_call><function=sit></function></tool_call>'):
+            with self.subTest(text=text):
+                bot = self._bot()
+                bot._handle_result(self._text_result(reply=text, retries=1))
+                self.assertFalse(bot.client.calls)
+                self.assertTrue(bot._jobs.empty())
         bot = self._bot()
-        res = self._text_result(retries=1)
-        bot._handle_result(res)
-        self.assertEqual(bot.client.calls,
-                         [('emote', 12),
-                          ('whisper', 'Alice', 'Born in 1981.')])
-        self.assertTrue(bot._jobs.empty())
-        self.assertEqual(bot.histories['w:Alice'][-1],
-                         {'role': 'assistant',
-                          'content': 'Born in 1981.'})
+        text = 'Sit down? I prefer standing.'
+        bot._handle_result(self._text_result(reply=text))
+        self.assertEqual(bot.client.calls, [('whisper', 'Alice', text)])
 
     def test_all_failed_calls_log_raw_and_retry_via_feedback(self):
         bot = self._bot()
@@ -2463,6 +2469,7 @@ class HandleResultTest(unittest.TestCase):
         bot._handle_result(res)
         job = bot._jobs.get_nowait()
         self.assertEqual(job.rounds, 1)
+        self.assertIsNone(job.tools)
         self.assertEqual(job.messages[-1],
                          {'role': 'tool', 'tool_call_id': 'c1',
                           'content': 'Sitting down'})

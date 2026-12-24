@@ -20,9 +20,7 @@ from tmw_npc.chatlogic import (
     build_messages,
     build_system_prompt,
     clean_reply,
-    parse_pseudo_actions,
     reply_lines,
-    salvage_args,
     split_chat_message,
     trim_history,
 )
@@ -280,61 +278,12 @@ class CleanReplyTest(unittest.TestCase):
     def test_keeps_plain_text(self):
         self.assertEqual(clean_reply('hi * there', 200), 'hi * there')
 
-
-class PseudoActionsTest(unittest.TestCase):
-    def test_parses_call_and_bare_say(self):
-        self.assertEqual(
-            parse_pseudo_actions('emote(speech) say You were born.'),
-            [('emote', {'name': 'speech'}),
-             ('say', {'message': 'You were born.'})])
-
-    def test_parses_colon_calls(self):
-        self.assertEqual(
-            parse_pseudo_actions(
-                'emote: surprise pickup: Cotton Shorts #5'),
-            [('emote', {'name': 'surprise'}),
-             ('pickup', {'item_id': 5})])
-
-    def test_keeps_leading_prose(self):
-        self.assertEqual(
-            parse_pseudo_actions('Let me grab it. pickup: hat'),
-            [('text', 'Let me grab it.'), ('pickup', {'name': 'hat'})])
-
-    def test_parses_toolcall_markup(self):
-        self.assertEqual(
-            parse_pseudo_actions(
-                '<tool_call><function=say><parameter=message>'
-                'hi</parameter></function></tool_call>'),
-            [('say', {'message': 'hi'})])
-
-    def test_drops_garbled_toolcall(self):
-        self.assertEqual(
-            parse_pseudo_actions(
-                '<tool_call>sits </parameter> </function> '
-                '</tool_call>'),
-            [])
-
-    def test_parses_leading_bare_verb(self):
-        self.assertEqual(
-            parse_pseudo_actions("sit Fine, I'll sit."),
-            [('sit', {}), ('text', "Fine, I'll sit.")])
-        self.assertEqual(
-            parse_pseudo_actions('say hello there'),
-            [('say', {'message': 'hello there'})])
-
-    def test_normal_text_untouched(self):
-        self.assertIsNone(parse_pseudo_actions('hello there'))
-        self.assertIsNone(parse_pseudo_actions('say, that is nice'))
-
-    def test_salvage_args(self):
-        self.assertEqual(salvage_args('pickup', 'Cotton Shorts #5'),
-                         {'item_id': 5})
-        self.assertEqual(salvage_args('pickup', 'Bat Wing'),
-                         {'name': 'Bat Wing'})
-        self.assertEqual(salvage_args('emote', 'happy'),
-                         {'name': 'happy'})
-        self.assertEqual(salvage_args('walk', 'to 50,40'),
-                         {'x': 50, 'y': 40})
+    def test_tool_syntax_is_filtered_but_normal_sentences_survive(self):
+        for line in ('emote(happy)', 'pickup: Shorts #5', '<tool_call>sit</tool_call>',
+                     'exploration(action="pause")', 'cancel_action {"action":"shop"}'):
+            self.assertEqual(clean_reply(line, 200), '')
+        for line in ('Sit down? No thanks.', 'Walk over there? Why?', 'Say hello for me.'):
+            self.assertEqual(clean_reply(line, 200), line)
 
 
 class ConfigTest(unittest.TestCase):

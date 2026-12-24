@@ -113,7 +113,7 @@ TOOL_USAGE_NOTE = (
     'argument; a call with missing arguments does nothing. To talk to a game '
     'NPC, use `npc` with its block ID. Your normal reply text only reaches '
     'players. Use `walk` with `name` to approach a visible player or NPC. '
-    'If the player asks you to walk to them, use their character name. '
+    'If you choose to walk to a player, use their character name. '
     'For travel between maps or floors, check reachable_exits and call go_to_exit '
     'once. You will see the new surroundings before choosing the next step. '
     'For item storage, first use npc on a chest or ask a banker to open item storage. '
@@ -352,7 +352,7 @@ def run_tool(client, name: str, args: dict, *, channel: str,
         return 'Error: a direct managed shop interaction is required'
 
     allowed = cfg.get('tool_allow') or DEFAULT_TOOL_ALLOW
-    # Speech salvage is an alternative to normal reply text, not a game action.
+    # Speech uses the same recipient and content checks as normal chat.
     if name not in ('say', 'whisper') and (
             not cfg.get('use_tools', True) or name not in allowed):
         return f'Error: {name} is disabled'

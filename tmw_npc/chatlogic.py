@@ -21,29 +21,13 @@ BUILTIN_IGNORED_SENDERS = {'server', 'gm'}
 
 MAX_REPLY_LINES = 4
 
-# Only match explicit directives, not questions about game mechanics.
-_ACTION_VERBS = {
-    'attack': ('attack', 'hunt'), 'kill': ('attack', 'hunt'),
-    'hunt': ('hunt', 'attack'), 'stop hunting': ('stop_attack',),
-    'walk': ('walk', 'go_to_exit', 'reachable_exits'), 'follow': ('follow',),
-    'equip': ('equip',), 'drink': ('use',),
-    'pick up': ('pickup',), 'sit': ('sit',), 'stand': ('stand',),
-    'buy': ('buy', 'browse_shop'),
-}
-
-
-def requested_action(text: str, char_name: str) -> tuple:
-    text = re.sub(r'^' + re.escape(char_name) + r'\b[\s,:!]*', '',
-                  text.strip(), flags=re.I).casefold()
-    match = re.match(r'(?:please\s+)?(' + '|'.join(_ACTION_VERBS) + r')\b', text)
-    return _ACTION_VERBS[match[1]] if match else ()
-
-
 _COMMAND_TEXT = re.compile(
     r'(?:^|\s)/[a-z][\w-]*(?=\s|$)|'
     r'\b(?:npc(?:_\w+)?|walk|follow|go_to_exit|reachable_exits|map|state|inventory|'
     r'attack|hunt|stop_attack|equip|use|stat|browse_shop|buy|sell|emote|trade(?:_\w+)?|remember|say|whisper|'
-    r'storage|deposit|withdraw|pickup|drop|sit|stand|face|respawn|party_reply)\s*(?:\(|\{|[a-z_]+\s*=)|'
+    r'storage|deposit|withdraw|pickup|drop|sit|stand|face|respawn|party_reply|exploration|cancel_action)'
+    r'\s*(?:\(|\{|[a-z_]+\s*=)|'
+    r'^\s*(?:emote|pickup|walk|sit|stand|face|respawn|party_reply|remember|say|whisper)\s*:|'
     r'<(?:tool_call|function|parameter)[=>]', re.I)
 
 # Asked some idle seconds after a quick reply, on a thinking-enabled
@@ -127,7 +111,7 @@ def clean_reply(text: str, max_chars: int | None,
         text = '\n'.join(' '.join(line.split()) for line in text.splitlines() if line.strip())
     else:
         text = ' '.join(text.split())
-    if _COMMAND_TEXT.search(text):
+    if contains_command_text(text):
         return ''
     if max_chars is not None:
         text = fit_reply(text, max_chars)
@@ -177,120 +161,9 @@ def reply_lines(text: str, budget: int) -> list[str]:
     return lines
 
 
-# Pseudo-tool syntax a model sometimes writes into reply text instead
-# of emitting real tool calls: 'emote(happy)', 'emote: happy',
-# 'pickup: Bat Wing #3', or raw '<tool_call>' markup. Only safe
-# effect verbs are recognized.
-_SALVAGE_VERBS = ('say', 'whisper', 'emote', 'sit', 'stand', 'face',
-                  'walk', 'pickup', 'respawn', 'party_reply',
-                  'remember')
-_PSEUDO_RE = re.compile(
-    r'\b(' + '|'.join(_SALVAGE_VERBS) + r')\s*(?:\(([^)]*)\)|:\s*)',
-    re.IGNORECASE)
-_BARE_SAY = re.compile(r'(say|whisper)\s+', re.IGNORECASE)
-# A bare verb at the very start ('sit Fine, ...', 'say hello'): no
-# colon, no parens. No-arg verbs command + trailing speech; the rest
-# take the remainder as their argument.
-_LEAD_BARE = re.compile(
-    r'(' + '|'.join(_SALVAGE_VERBS) + r')\s+', re.IGNORECASE)
-_NOARG_VERBS = {'sit', 'stand', 'face', 'respawn', 'party_reply'}
-_TOOLCALL_RE = re.compile(
-    r'<tool_call>(.*?)</tool_call>|<tool_call>(.*)', re.DOTALL)
-_FUNC_RE = re.compile(r'function\s*=\s*([A-Za-z_]\w*)')
-_PARAM_RE = re.compile(
-    r'parameter\s*=\s*([A-Za-z_]\w*)\s*>(.*?)</parameter>', re.DOTALL)
-
-
-def parse_pseudo_actions(text: str) -> list | None:
-    """Split reply text containing pseudo tool syntax into segments.
-
-    Returns a list of ('text', str) and (verb, kwargs) tuples in
-    order, or ``None`` when the text contains no pseudo call at all.
-    Unparseable '<tool_call>' blobs are dropped rather than spoken.
-    """
-    spans = []  # (start, end, verb, kwargs|argmark|None)
-    for m in _TOOLCALL_RE.finditer(text):
-        body = m.group(1) if m.group(1) is not None \
-            else (m.group(2) or '')
-        fm = _FUNC_RE.search(body)
-        kwargs = ({k: v.strip() for k, v in _PARAM_RE.findall(body)}
-                  if fm else None)
-        spans.append((m.start(), m.end(),
-                      fm.group(1).lower() if fm else None, kwargs))
-    for m in _PSEUDO_RE.finditer(text):
-        payload = ('args', m.group(2)) if m.group(2) is not None \
-            else ('colon',)
-        spans.append((m.start(), m.end(), m.group(1).lower(), payload))
-    m0 = _LEAD_BARE.match(text)
-    if m0:
-        verb = m0.group(1).lower()
-        payload = ('bare',) if verb in _NOARG_VERBS else ('colon',)
-        spans.append((0, m0.end(), verb, payload))
-    spans.sort(key=lambda s: s[0])
-    if not spans:
-        return None
-
-    parts = []
-
-    def add_text(s):
-        s = s.strip()
-        if not s:
-            return
-        # A bare 'say ...'/'whisper ...' left between calls is speech.
-        m = _BARE_SAY.match(s) if parts else None
-        if m:
-            parts.append((m.group(1).lower(), {'message': s[m.end():]}))
-        else:
-            parts.append(('text', s))
-
-    pos = 0
-    for i, (start, end, verb, payload) in enumerate(spans):
-        if start < pos:
-            continue  # nested inside another span
-        add_text(text[pos:start])
-        if verb is None:          # unparseable <tool_call> blob
-            pos = end
-            continue
-        if payload is None or isinstance(payload, dict):
-            kwargs = payload or {}      # <tool_call> segment
-            pos = end
-        elif payload[0] == 'args':       # verb(args)
-            kwargs = salvage_args(verb, payload[1].strip())
-            pos = end
-        elif payload[0] == 'bare':       # leading 'sit <speech>'
-            kwargs = {}
-            pos = end
-        else:                            # verb: rest up to next span
-            nxt = next((s[0] for s in spans[i + 1:] if s[0] >= end),
-                       len(text))
-            kwargs = salvage_args(verb, text[end:nxt].strip())
-            pos = nxt
-        parts.append((verb, kwargs))
-    add_text(text[pos:])
-    return parts
-
-
-def salvage_args(verb: str, arg: str) -> dict:
-    """Map a salvaged pseudo call to keyword arguments for run_tool."""
-    if verb in ('say', 'whisper'):
-        return {'message': arg}
-    if verb == 'emote':
-        return {'name': arg}
-    if verb == 'pickup':
-        m = re.search(r'#(\d+)', arg)
-        if m:
-            return {'item_id': int(m.group(1))}
-        return {'item_id': int(arg)} if arg.isdigit() \
-            else {'name': arg}
-    if verb == 'walk':
-        nums = re.findall(r'-?\d+', arg)
-        return ({'x': int(nums[0]), 'y': int(nums[1])}
-                if len(nums) >= 2 else {})
-    if verb == 'party_reply':
-        return {'accept': not re.match(r'(?i)no|reject', arg)}
-    if verb == 'remember':
-        return {'fact': arg}
-    return {}
+def contains_command_text(text: str) -> bool:
+    """Detect malformed tool output without ever executing chat text."""
+    return bool(_COMMAND_TEXT.search(text))
 
 
 def build_chime_messages(system_prompt: str, lines: list[str],
