@@ -34,6 +34,7 @@ from tmw_npc.tools import (
     DEFAULT_TOOL_ALLOW,
     EMOTES,
     EXIT_TOOLS,
+    affordable_target,
     build_tool_specs,
     run_tool,
 )
@@ -560,6 +561,46 @@ class HandleResultTest(unittest.TestCase):
                                      sender='Alice', cfg=bot.cfg).startswith('Error:'))
         self.assertFalse(packets)
         self.assertNotIn('stat', [t['function']['name'] for t in bot._background_tools()])
+
+    def test_affordable_stat_targets_include_price_steps_and_cap(self):
+        for current, points, expected in [(0, 100, 0), (1, 0, 1), (10, 4, 11),
+                                          (10, 5, 12), (1, 169, 45), (1, 170, 46),
+                                          (1, 91, 31), (98, 1000, 99)]:
+            with self.subTest(current=current, points=points):
+                self.assertEqual(affordable_target(current, points), expected)
+
+    def test_stat_decisions_use_the_remaining_pool_after_each_confirmed_target(self):
+        bot, client, sent, _ = self._planning_bot()
+        client.player.luk = client.player.dex = 1
+        client.player.status_point = 261
+        for attr, code, target, costs, left in [
+                ('luk', 0x12, 46, [2, 3, 4, 5, 6], 91),
+                ('dex', 0x11, 31, [2, 3, 4], 1)]:
+            bot._queue_text('w:Alice', 'whisper', 'Alice', 'How about the next quest requirement?')
+            job = self._chat_reply(bot, 'stat', {'stat_name': attr, 'target': target})
+            context = job.messages[-1]['content']
+            if attr == 'luk':
+                self.assertIn('LUK 2 to 59', context)
+            else:
+                self.assertIn('LUK 46', context)
+                self.assertIn('DEX 2 to 31', context)
+                self.assertIn('unspent stat points: 91', context)
+            for before in range(1, target):
+                self.assertEqual(sent, [struct.pack('<HHB', 0xbb, code, 0)])
+                sent.clear()
+                balance = client.player.status_point - costs[(before - 1) // 10]
+                for field, value in [(9, balance), (code, before + 1)]:
+                    packet = parse_packet(0xb0, struct.pack('<HHI', 0xb0, field, value))
+                    bot.handle_event(*client._handle_packet(packet))
+                    bot._check_stat_result()
+                    if field == 9:
+                        self.assertFalse(sent)
+            self.assertFalse(sent)
+            self.assertIsNone(bot._pending_stat)
+            report = bot._jobs.get_nowait()
+            self.assertEqual(report.kind, 'stat_result')
+            self.assertEqual(report.messages[-1]['content'],
+                             f'{attr.upper()} increased from 1 to {target}. {left} status points left.')
 
     def test_stat_target_advances_on_confirmations_and_stops_at_target(self):
         bot = self._bot()

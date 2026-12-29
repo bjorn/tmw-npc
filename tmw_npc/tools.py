@@ -52,6 +52,7 @@ DEFAULT_TOOL_ALLOW = [
 COMBAT_TOOLS = {'attack', 'hunt', 'stop_attack'}
 STAT_FIELDS = {'str': 'str_', 'agi': 'agi', 'vit': 'vit', 'int': 'int_',
                'dex': 'dex', 'luk': 'luk'}
+MAX_BASE_STAT = 99
 EXIT_TOOLS = {'reachable_exits', 'go_to_exit'}
 DIALOG_TOOLS = {'npc', 'npc_next', 'npc_close', 'npc_choose',
                 'npc_input_str', 'npc_input_int'}
@@ -72,6 +73,23 @@ def is_monster(being) -> bool:
 
 def is_npc(being) -> bool:
     return being.block_id >= FIRST_NPC_BLOCK_ID and not is_warp_being(being) and not is_monster(being)
+
+
+def stat_cost(current: int) -> int:
+    """Cost of the next increase, as in tmwAthena's pc_need_status_point."""
+    return (current + 9) // 10 + 1
+
+
+def affordable_target(current: int, points: int) -> int:
+    """Highest base value reachable by spending this pool on one attribute."""
+    while 0 < current < MAX_BASE_STAT:
+        cost = stat_cost(current)
+        if cost > points:
+            break
+        current += 1
+        points -= cost
+    return current
+
 
 # Commands whose results carry information the model may want to react
 # to; their outputs are fed back for one follow-up turn.
@@ -255,11 +273,13 @@ def build_tool_specs(allow: list[str] | None,
                     'Spend status points only if you decide this fits your build. '
                     'Player advice is optional; you can discuss it or decline. Call alone '
                     'with the base attribute and your chosen final target, or omit target '
-                    'for one level. Wait for the outcome before reporting progress.'),
+                    'for one level. Use the affordable targets in game state. '
+                    'Wait for the outcome before reporting progress.'),
                     parameters={'type': 'object', 'additionalProperties': False,
                                 'properties': {'stat_name': {'type': 'string',
                                                              'enum': list(STAT_FIELDS)},
-                                               'target': {'type': 'integer', 'minimum': 1, 'maximum': 99}},
+                                               'target': {'type': 'integer', 'minimum': 1,
+                                                          'maximum': MAX_BASE_STAT}},
                                 'required': ['stat_name']})
             elif name == 'attack':
                 spec = dict(spec, description='Attack a visible monster '
@@ -430,7 +450,7 @@ def run_tool(client, name: str, args: dict, *, channel: str,
         current = getattr(client.player, STAT_FIELDS[stat])
         if current <= 0:
             return 'Error: current base stat not known yet'
-        cost = (current + 9) // 10 + 1
+        cost = stat_cost(current)
         if client.player.status_point < cost:
             return f'Error: raising {stat.upper()} requires {cost} status points'
         args = {'stat_name': stat}

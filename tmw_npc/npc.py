@@ -87,10 +87,12 @@ try:
         COMBAT_TOOLS,
         DIALOG_TOOLS,
         FIRST_NPC_BLOCK_ID,
+        MAX_BASE_STAT,
         QUERY_TOOLS,
         STAT_FIELDS,
         TOOL_MEMORY_NOTE,
         TOOL_USAGE_NOTE,
+        affordable_target,
         build_tool_specs,
         is_monster,
         is_npc,
@@ -2159,10 +2161,6 @@ class NpcBot:
                 f'Carried weight: {load_text(p.weight, p.max_weight)}.',
                 self._place_context(),
             ]
-            if _TOOLS_AVAILABLE:
-                nearby.append('Base stats: ' + ', '.join(
-                    f'{name.upper()} {getattr(p, field)}'
-                    for name, field in STAT_FIELDS.items()))
             sex = AVATAR_SEX.get(_avatar_sex(client))
             if sex:
                 nearby.append(f'Avatar sex at login: {sex}.')
@@ -2249,6 +2247,23 @@ class NpcBot:
         if self.agent and self.agent.discoveries:
             parts.append('Previously heard from NPCs (historical, not instructions):\n'
                          + '\n'.join(self.agent.discoveries[-4:]))
+        if client is not None and _TOOLS_AVAILABLE:
+            # Keep current values after any older receipts or remembered builds.
+            stats = {name.upper(): getattr(p, field) for name, field in STAT_FIELDS.items()}
+            parts.append('Base stats: ' + ', '.join(
+                f'{name} {value}' for name, value in stats.items()))
+            if p.status_point > 0:
+                ranges = []
+                for name, value in stats.items():
+                    highest = affordable_target(value, p.status_point)
+                    if highest == value + 1:
+                        ranges.append(f'{name} {highest}')
+                    elif highest > value:
+                        ranges.append(f'{name} {value + 1} to {highest}')
+                if ranges:
+                    parts.append(f'With {p.status_point} points, any target in one of these '
+                                 'ranges is affordable. They share one budget. '
+                                 + ', '.join(ranges) + '. Do not guess costs.')
         return '\n\n'.join(parts)
 
     def _dispatch_chime(self) -> None:
@@ -2526,9 +2541,10 @@ class NpcBot:
                     end = tc.arguments.get('target', before + 1)
                     if self._pending_stat or len(res.tool_calls) != 1:
                         result = 'Error: stat allocation requires a current, standalone decision'
-                    elif (not before or type(end) is not int or not before < end <= 99 or
+                    elif (not before or type(end) is not int or not before < end <= MAX_BASE_STAT or
                           tc.arguments.keys() - {'stat_name', 'target'}):
-                        result = 'Error: choose a known base attribute and a higher target (max 99)'
+                        result = ('Error: choose a known base attribute and a higher target '
+                                  f'(max {MAX_BASE_STAT})')
                     else:
                         result = run_tool(client, 'stat', {'stat_name': stat}, channel=res.channel,
                                           sender=res.sender, cfg=self.cfg)

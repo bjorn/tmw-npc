@@ -186,9 +186,10 @@ See `npc-config.example.json` for every option. Highlights:
 - `use` activates one carried usable item by exact `name` or inventory `index`
   during a direct reply. It is separate from `equip`; the game server
   decides whether the item takes effect.
-- Inferious treats stat advice as a suggestion. In a direct conversation he
-  can decline, discuss his build, or choose an attribute and target. The
-  controller checks the cost and waits for each confirmed increase. The
+- Inferious treats stat advice as a suggestion. He sees how far his
+  unspent points could raise each attribute on its own. He can decline,
+  discuss his build or choose an attribute and target. The controller
+  checks the cost and waits for each confirmed increase. The
   model receives one final outcome to report, not one turn per level.
 - With `cancel_action` Inferious can stop further stat increases, a trip,
   a storage session or a shop visit in the same conversation. It cannot
