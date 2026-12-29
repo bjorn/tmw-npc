@@ -2708,8 +2708,9 @@ class NpcBot:
                     and res.retries < self.cfg['reply_retries']):
                 self._retry_job(res, f'Malformed tool output in {res.kind}, retrying')
                 return
+            # Only unsolicited room chatter needs to fit a single packet.
             reply = clean_reply(res.reply, None, char_name=self.char_name,
-                                keep_lines=res.kind == 'reply')
+                                keep_lines=res.kind != 'chime')
             if reply and res.kind in ('afterthought', 'chime'):
                 if reply.lstrip('*.\'" ').upper().startswith('NOTHING'):
                     log.info('%s for %s: nothing to add', res.kind, res.sender)
@@ -2725,7 +2726,7 @@ class NpcBot:
                     if re.search(r"\b(?:i|we)\s+(?:(?:must(?:'ve| have)|already|just|also|probably|"
                                  r"might have|have)\s+)*sold\b|\band sold\b", reply, re.I):
                         reply = self._sale_record()
-                    if res.kind == 'reply':
+                    if res.kind != 'chime':
                         first = self._send_answer(res.channel, res.sender, reply, res.key)
                         if first:
                             spoken.append(first)

@@ -3025,6 +3025,40 @@ class HandleResultTest(unittest.TestCase):
         self.assertTrue(bot._jobs.empty() and bot._slow_jobs.empty())
         self.assertFalse(bot._afterthoughts)
 
+    def test_follow_up_observations_use_the_same_queue_as_direct_replies(self):
+        bot = self._bot()
+        bot.rate = RateLimiter(min_interval=0)
+        observation = ('Useful observation for memory: on 002-2 (Sandstorm Desert Indoors) '
+                       'at (30,27), these NPCs are now observed live: Ontas #110000390 '
+                       '(26,27), Sara #110000386 (28,31), Rynoh #110000389 (24,27), '
+                       'Drabur #110000388 (20,22) and the innkeeper.')
+        bot._handle_result(self._text_result(kind='afterthought', reply=observation))
+        self.assertEqual(len(bot.client.calls), 1)
+        self.assertNotIn('innkeeper', str(bot.histories))
+        bot._dispatch_continuations()
+        self.assertEqual(len(bot.client.calls), 2)
+        lines = []
+        for action, sender, line in bot.client.calls:
+            self.assertEqual((action, sender), ('whisper', 'Alice'))
+            self.assertLessEqual(len(line.encode()), 200)
+            lines.append(line)
+        self.assertEqual(' '.join(lines), observation)
+        self.assertEqual(bot.histories['w:Alice'][-1]['content'], '\n'.join(lines))
+        self.assertFalse(bot._continuations)
+
+    def test_only_ambient_chatter_is_limited_to_one_line(self):
+        for kind in ('afterthought', 'npc_range', 'chime'):
+            with self.subTest(kind=kind):
+                bot = self._bot()
+                bot.rate = RateLimiter(min_interval=0)
+                bot.cfg.update(max_reply_chars=12, address_in_public=False)
+                bot._handle_result(self._text_result(
+                    kind=kind, channel='public', key='p:Alice', reply='The gate\nis closed.'))
+                bot._dispatch_continuations()
+                expected = ['The gate...'] if kind == 'chime' else ['The gate', 'is closed.']
+                self.assertEqual(bot.client.calls, [('say', line) for line in expected])
+                self.assertFalse(bot._continuations)
+
     def test_superseded_or_unsafe_reply_has_no_pending_parts(self):
         bot = self._bot()
         bot.rate = RateLimiter(min_interval=0)
