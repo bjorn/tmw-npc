@@ -23,7 +23,7 @@ MAX_REPLY_LINES = 4
 
 _COMMAND_TEXT = re.compile(
     r'(?:^|\s)/[a-z][\w-]*(?=\s|$)|'
-    r'\b(?:npc(?:_\w+)?|walk|follow|go_to_exit|reachable_exits|map|state|inventory|'
+    r'\b(?:npc(?:_\w+)?|walk|follow|go_to_exit|reachable_exits|travel_log|map|state|inventory|'
     r'attack|hunt|stop_attack|equip|use|stat|browse_shop|buy|sell|emote|trade(?:_\w+)?|remember|say|whisper|'
     r'storage|deposit|withdraw|pickup|drop|sit|stand|face|respawn|party_reply|exploration|cancel_action)'
     r'\s*(?:\(|\{|[a-z_]+\s*=)|'

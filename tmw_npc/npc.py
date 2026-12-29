@@ -99,6 +99,7 @@ try:
         is_warp_being,
         run_tool,
     )
+    from .travel import TravelLog
     _TOOLS_AVAILABLE = True
 except ImportError:
     # tmw-mcp < 0.1.4 has no commands module; fall back to text replies.
@@ -248,6 +249,7 @@ class NpcBot:
     """Ties the GameClient event stream to the LLM worker."""
 
     agent = None
+    travel = None
     _pending_drop = None
     _closed_dialog = None
 
@@ -303,6 +305,11 @@ class NpcBot:
             min_interval=cfg['min_reply_interval'],
             sender_cooldown=cfg['sender_cooldown'])
         self.password = password_for_safety_check(cfg['credentials_file'])
+        if any(t['function']['name'] == 'travel_log' for t in self.tools or []):
+            self.travel = TravelLog(cfg['memory_file'] + '.travel.sqlite3', self.password)
+            self.system_prompt += (
+                ' While following, you automatically record named NPCs, warp entrances and '
+                'landings. Use travel_log to recall them. No separate remember call is needed.')
         token = llm_token(cfg)
         state = os.environ.get('XDG_STATE_HOME') or os.path.expanduser('~/.local/state')
         api_log = (ApiLog(os.path.join(state, 'tmw-npc', 'api'), (self.password, token))
@@ -446,7 +453,8 @@ class NpcBot:
                     (data.index, data.amount) == (drop.index, drop.count)):
                 self._finish_drop(f'Inventory confirmed removal of {drop.count} x {drop.item} after my drop request.')
             if etype in ('map_change', 'map_server_change'):
-                p = client.player
+                # Another warp in the same batch can already have changed client.player.
+                p = data or client.player
                 self.home = (p.x, p.y)
                 self._schedule_wander()
                 self._record_recent_event(
@@ -1823,6 +1831,8 @@ class NpcBot:
                 a.waiting, a.deadline = 'shop', self._shop.deadline + 60
         elif call.name == 'item_lore':
             outcome = self._item_lore(args, goal.sender, goal.channel)
+        elif call.name == 'travel_log':
+            outcome = self._travel_log(args)
         elif call.name in GAME_ACTIONS:
             outcome = self._agent_action(call)
         elif len(matches) == 1:
@@ -2149,6 +2159,9 @@ class NpcBot:
             if notes:
                 text += ' Previously observed here: ' + '; '.join(notes[-3:])
         return text
+
+    def _travel_log(self, args):
+        return self.travel.lookup(args) if self.travel else 'Error: travel log disabled.'
 
     def _item_lore(self, args, sender, channel):
         selector = args.get('item')
@@ -2545,6 +2558,8 @@ class NpcBot:
                         return
                 elif tc.name == 'item_lore':
                     result = self._item_lore(tc.arguments, res.sender, res.channel)
+                elif tc.name == 'travel_log':
+                    result = self._travel_log(tc.arguments)
                 elif tc.name == 'drop':
                     result = self._start_drop(tc.arguments, res)
                     if result is None:
@@ -2887,7 +2902,12 @@ class NpcBot:
                 self._drain_results()
                 time.sleep(0.2)
                 continue
-            for event in client.process_packets(timeout=0.2):
+            if self.travel:
+                self.travel.before_packets(client)
+            events = client.process_packets(timeout=0.2)
+            if self.travel:
+                self.travel.record(events)
+            for event in events:
                 try:
                     self.handle_event(event[0], event[1])
                 except Exception as e:

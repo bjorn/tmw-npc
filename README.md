@@ -64,6 +64,11 @@ An accepted investigation sets aside the idle goal until the investigation
 ends. A new message alone does not interrupt a walk or change the goal.
 Private investigations stay in the original conversation.
 
+The planner waits while Inferious follows someone or talks to an NPC.
+During dialog the model still chooses answers using the conversation
+goal, the NPC's lines and relevant hints. When the dialog closes the
+planner can continue from what it learned.
+
 The planner waits for matching receipts and combat or movement outcomes;
 submitting a pickup or attack is not proof of a drop or kill. Quest goals
 survive travel and restart. Ordinary NPC menus use the same bounded dialog
@@ -189,6 +194,17 @@ See `npc-config.example.json` for every option. Highlights:
   same map. An empty target ends following.
   Losing sight of the player for ten seconds also ends following.
   A new walk, combat action or NPC interaction takes priority.
+- While following, Inferious automatically records named NPCs and visible
+  warp entrances once per location on each map visit. Each crossing has
+  a separate entry with the targeted entrance when known and the actual
+  landing. Recording these events makes no model calls.
+  Chat and quest decisions can use `travel_log` to look up an NPC, map
+  or kind of observation (`npc`, `warp`, `crossing`). Results show up
+  to 24 matches in travel order, with an offset for older entries.
+  The latest 4,096 observations live in `<memory_file>.travel.sqlite3`,
+  separate from chat and quest notes. The log omits player names and
+  messages. Set `memory_file` to `""` or omit `travel_log` from a custom
+  `tool_allow` to disable both recording and lookup.
 - `use` activates one carried usable item by exact `name` or inventory `index`
   during a direct reply. It is separate from `equip`; the game server
   decides whether the item takes effect.

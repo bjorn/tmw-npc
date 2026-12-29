@@ -47,8 +47,9 @@ TOOLS = [
 
 # These use the normal game-thread dispatcher. Tools with a separate
 # authorization flow (notably purchases and sales) stay in that flow.
-GAME_ACTIONS = {'item_lore', 'browse_shop', 'state', 'map', 'reachable_exits', 'go_to_exit', 'walk', 'pickup',
-                'equip', 'use', 'attack', 'sit', 'stand', 'face', 'emote'}
+GAME_ACTIONS = {'item_lore', 'travel_log', 'browse_shop', 'state', 'map', 'reachable_exits',
+                'go_to_exit', 'walk', 'pickup', 'equip', 'use', 'attack', 'sit', 'stand',
+                'face', 'emote'}
 
 
 @dataclass

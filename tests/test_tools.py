@@ -31,6 +31,7 @@ from tmw_npc.llm import ChatClient, LlmError, ToolCall, parse_completion
 from tmw_npc.memory import Memory
 from tmw_npc.npc import LlmJob, LlmResult, NpcBot
 from tmw_npc.ratelimit import RateLimiter
+from tmw_npc.travel import TravelLog
 from tmw_npc.tools import (
     DEFAULT_TOOL_ALLOW,
     EMOTES,
@@ -173,6 +174,20 @@ class BuildToolSpecsTest(unittest.TestCase):
             'remember',
             [s['function']['name']
              for s in build_tool_specs(None, with_memory=False)])
+
+    def test_travel_log_respects_memory_and_the_allowlist(self):
+        for memory, allow, enabled in ((True, None, True), (False, None, False),
+                                       (True, ['follow'], False), (True, ['travel_log'], True)):
+            with self.subTest(memory=memory, allow=allow), tempfile.TemporaryDirectory() as directory:
+                path = os.path.join(directory, 'memory.json') if memory else ''
+                cfg = dict(DEFAULTS, char_name='Npc', memory_file=path, tool_allow=allow,
+                           api_debug_log=False, agent_enabled=False)
+                with patch('tmw_npc.npc.llm_token', return_value='test-token'), \
+                        patch('tmw_npc.npc.password_for_safety_check', return_value=''):
+                    bot = NpcBot(cfg)
+                self.assertEqual('travel_log' in [t['function']['name'] for t in bot.tools], enabled)
+                self.assertEqual(bot.travel is not None, enabled)
+                self.assertEqual(os.listdir(directory), [])
 
     def test_exploration_controls_require_enabled_planner_and_allowlist(self):
         for tools in (build_tool_specs(None, with_agent=False), build_tool_specs(['walk'])):
@@ -1273,6 +1288,71 @@ class HandleResultTest(unittest.TestCase):
                 self.assertEqual(client.player.x, 2 if corrected else 5)
                 self.assertIsNone(client._walk_dest)
                 self.assertFalse(client._follow_target_name)
+
+    def test_follow_records_sightings_and_crossings_without_new_decisions(self):
+        bot, client, packets, npc_id = self._planning_bot()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        bot.travel = TravelLog(os.path.join(directory.name, 'travel.sqlite3'))
+        bot.cfg.update(wander=False)
+        client.beings[123] = Being(123, 'Alice', x=6, y=0)
+        bot._queue_text('w:Alice', 'whisper', 'Alice', 'Want to come along?')
+        self._chat_reply(bot, 'follow', {'target': 'Alice'})
+
+        def events():
+            yield [client._handle_packet(BeingSpawn(npc_id + 1, species=45, x=6)),
+                   client._handle_packet(BeingRemove(123, reason=0))]
+            self.assertEqual(client._follow_state, 'warping')
+            yield [client._handle_packet(ChangeMap('other', 2, 1)),
+                   client._handle_packet(BeingSpawn(npc_id + 2, species=100, x=7, y=1))]
+            self.assertIn(build_name_request(npc_id + 2), packets)
+            yield [client._handle_packet(BeingNameResponse(npc_id + 2, 'Banker')),
+                   client._handle_packet(ChangeMap('cave', 5, 6))]
+            bot._relogin = True
+            yield []
+
+        stream = events()
+        client.process_packets = lambda timeout: next(stream)
+        cmap = CollisionMap('town', 7, 1, [[True] * 7], warps=[(6, 0, 1, 1)])
+        with patch('tmw_mcp.maps.load_collision', return_value=cmap), \
+                patch.object(client, 'walk_to') as move:
+            bot._game_loop()
+        move.assert_called_once_with(6, 0)
+        self.assertEqual(client._follow_target_name, 'Alice')
+        self.assertTrue(bot._jobs.empty() and bot._slow_jobs.empty())
+        self.assertFalse(bot.agent.goal)
+        history = TravelLog(bot.travel.path).lookup({})
+        self.assertIn('Vincent', history)
+        self.assertIn('Banker', history)
+        self.assertIn('other (7, 1)', history)
+        self.assertIn('town (6, 0) to other (2, 1)', history)
+        self.assertIn('cave (5, 6)', history)
+        self.assertNotIn('Alice', history)
+        self.assertIn('Map changed to other at (2, 1).', bot._recent_events)
+        self.assertIn('Map changed to cave at (5, 6).', bot._recent_events)
+
+    def test_chat_and_planner_can_consult_follow_history_without_acting(self):
+        bot, client, packets, _ = self._planning_bot()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        bot.travel = TravelLog(os.path.join(directory.name, 'travel.sqlite3'))
+        client._follow_target_name = 'Alice'
+        bot.travel.before_packets(client)
+        bot.travel.record([])
+        client._follow_target_name = ''
+        bot._handle_result(self._text_result(
+            reply='He was at the docks.',
+            tool_calls=[ToolCall('check', 'travel_log', {'npc': 'Vincent'})]))
+        followup = bot._jobs.get_nowait()
+        self.assertNotIn('docks', str(followup.messages))
+        self.assertIn('town (4, 0)', followup.messages[-2]['content'])
+        self.assertFalse(packets)
+        planner, _, sent, _ = self._planning_bot()
+        planner.travel = TravelLog(bot.travel.path)
+        self._decide(planner, 'travel_log', map_id='town')
+        self.assertIn('Vincent', planner.agent.messages[-1]['content'])
+        self.assertIn('town (4, 0)', planner.agent.messages[-1]['content'])
+        self.assertFalse(sent or planner.agent.waiting)
 
     def test_follow_and_stop_are_conversation_even_when_debounced(self):
         bot, client, packets, _ = self._planning_bot()

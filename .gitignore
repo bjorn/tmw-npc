@@ -9,3 +9,4 @@ npc-config.json
 npc-memory.json
 *.agent.json
 *.agent.json.tmp
+*.travel.sqlite3*

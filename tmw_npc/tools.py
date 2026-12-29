@@ -1,8 +1,8 @@
 """Tool surface for the NPC: schemas for the LLM plus dispatch.
 
 Specs come from ``tmw_mcp.commands.TOOL_SPECS`` (shared with the MCP
-server) filtered to an allowlist, plus a local ``remember`` tool handled
-by the bot's memory store. Execution goes through
+server) filtered to an allowlist, plus local tools for memory,
+travel history and planning. Game actions go through
 ``tmw_mcp.commands.execute_tool_command`` against our own GameClient, on
 the game thread.
 """
@@ -41,7 +41,7 @@ EMOTES = {
 # 'say' produced empty say({}) calls roughly half the time.
 DEFAULT_TOOL_ALLOW = [
     'emote', 'sit', 'stand', 'face', 'walk', 'follow', 'pickup', 'drop', 'equip', 'use',
-    'respawn', 'party_reply', 'state', 'stat', 'inventory', 'map', 'remember',
+    'respawn', 'party_reply', 'state', 'stat', 'inventory', 'map', 'remember', 'travel_log',
     'attack', 'hunt', 'stop_attack', 'browse_shop', 'buy', 'sell', 'item_lore',
     'storage', 'deposit', 'withdraw', 'close_storage',
     'reachable_exits', 'go_to_exit',
@@ -68,7 +68,9 @@ except ImportError:  # Older clients lack the type-only classifier.
 
 
 def is_monster(being) -> bool:
-    return being.species >= 1002 and being.max_hp > 0
+    # Spawn packets lack health fields. Treat monster species as such
+    # until a visibility update identifies a zero-HP NPC.
+    return being.species >= 1002 and getattr(being, 'max_hp', 1) > 0
 
 
 def is_npc(being) -> bool:
@@ -92,7 +94,7 @@ def affordable_target(current: int, points: int) -> int:
 
 
 # Give the model these results before it answers the player.
-QUERY_TOOLS = {'state', 'inventory', 'map', 'reachable_exits', 'item_lore'}
+QUERY_TOOLS = {'state', 'inventory', 'map', 'reachable_exits', 'item_lore', 'travel_log'}
 
 REMEMBER_SPEC = {
     'name': 'remember',
@@ -150,7 +152,7 @@ def build_tool_specs(allow: list[str] | None,
     names = DEFAULT_TOOL_ALLOW if not allow else allow
     out = []
     for name in names:
-        if name == 'remember' and not with_memory:
+        if name in ('remember', 'travel_log') and not with_memory:
             continue
         if name == 'exploration':
             if not with_agent:
@@ -181,6 +183,17 @@ def build_tool_specs(allow: list[str] | None,
                         'quest notes by exact display name or type ID. Not a live price.',
                         parameters={'type': 'object', 'properties': {'item': {'type': 'string'}},
                                     'required': ['item'], 'additionalProperties': False})
+        elif name == 'travel_log':
+            spec = dict(name=name, description=(
+                'Look up places you visited while following. NPCs, visible warps and actual '
+                'crossings are recorded automatically. Use crossing for a route, warp for '
+                'entrances seen. Check live reachable_exits before travelling.'),
+                parameters={'type': 'object', 'additionalProperties': False, 'properties': {
+                    'kind': {'type': 'string', 'enum': ['all', 'npc', 'warp', 'crossing']},
+                    'map_id': {'type': 'string', 'description': 'Exact map ID on either side.'},
+                    'npc': {'type': 'string', 'description': 'Part or all of an NPC name.'},
+                    'offset': {'type': 'integer', 'minimum': 0,
+                               'description': 'Skip this many recent matching entries.'}}})
         elif name == 'remember':
             spec = dict(REMEMBER_SPEC)
         elif name == 'walk' and 'go_to_exit' in _SPECS:
