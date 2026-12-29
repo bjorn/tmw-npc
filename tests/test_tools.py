@@ -2440,6 +2440,79 @@ class HandleResultTest(unittest.TestCase):
             self.assertTrue(bot._relogin)
             self.assertEqual(packets[-1], build_npc_menu_choice(npc_id, 2))
 
+    def test_saved_quiz_hints_reach_each_input_after_reconnecting(self):
+        bot, client, packets, npc_id = self._planning_bot()
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'memory.json')
+            memory = Memory(path)
+            memory.remember('First the guard, then the tailor, then the builder.', about='Vincent')
+            memory.remember('A player suggests 1. Arin 2. Fran 3. Nico.', about="Vincent's quiz")
+            memory.remember('Private detail', about='Bob')
+            bot.memory = Memory(path)
+        self.assertFalse(bot.histories)
+        bot._queue_text('w:Alice', 'whisper', 'Alice', 'How about the skill quiz?')
+        request = self._chat_reply(bot, 'npc', {'npc_id': npc_id}, reply='')
+        context = request.messages[-1]['content']
+        self.assertIn('1. Arin 2. Fran 3. Nico', context)
+        self.assertNotIn('Private detail', context)
+        self.assertEqual(packets, [build_npc_click(npc_id)])
+
+        def receive(packet):
+            bot.handle_event(*client._handle_packet(packet))
+            bot._dispatch_dialog()
+
+        receive(NpcChoice(npc_id=npc_id, choices=['Start', 'Leave']))
+        menu = bot._jobs.get_nowait()
+        self.assertIn('First the guard', menu.messages[-1]['content'])
+        self._dialog_reply(bot, menu, ToolCall('menu', 'npc_choose', {'choice': 1}))
+        answers = [('guard', 'Arin'), ('tailor', 'Fran'), ('builder', 'Nico')]
+        for number, (role, answer) in enumerate(answers, 1):
+            receive(NpcMessage(npc_id=npc_id, message=f'Who is the {role}?'))
+            receive(NpcNext(npc_id=npc_id))
+            self.assertEqual(packets[-1], build_npc_next(npc_id))
+            receive(parse_packet(0x1d4, struct.pack('<HI', 0x1d4, npc_id)))
+            job = bot._jobs.get_nowait()
+            self.assertEqual([t['function']['name'] for t in job.tools], ['npc_input_str'])
+            prompt = job.messages[-1]['content']
+            self.assertIn(f'Who is the {role}?', prompt)
+            self.assertIn(f'Text prompt {number}', prompt)
+            self.assertIn('1. Arin 2. Fran 3. Nico', prompt)
+            self.assertNotIn('Private detail', prompt)
+            self.assertEqual(packets[-1], build_npc_next(npc_id))
+            self._dialog_reply(bot, job, ToolCall('input', 'npc_input_str', {'text': answer}))
+            payload = answer.encode() + b'\0'
+            self.assertEqual(packets[-1], struct.pack('<HHI', 0x1d5, 8 + len(payload), npc_id)
+                             + payload)
+        for _ in range(13):
+            receive(NpcNext(npc_id=npc_id))
+        receive(NpcMessage(npc_id=npc_id, message='[You learned Skill Focus]'))
+        receive(NpcClose(npc_id=npc_id))
+        self.assertEqual(packets[-1], build_npc_close(npc_id))
+        self.assertIn('You learned Skill Focus', bot._prompt_context('Alice'))
+        self.assertFalse(bot._dialog or bot._relogin or bot._llm_pending)
+        self.assertTrue(bot._jobs.empty())
+
+    def test_text_retry_keeps_question_number_and_only_sends_the_model_choice(self):
+        bot, packets, npc_id = self._click_guide()
+        bot.memory = Memory('')
+        bot.memory.remember('A player suggested Rose.', about='Guide')
+        request = parse_packet(0x1d4, struct.pack('<HI', 0x1d4, npc_id))
+        bot.handle_event(*bot.client._handle_packet(request))
+        bot._dispatch_dialog()
+        first = bot._jobs.get_nowait()
+        self._dialog_reply(bot, first, ToolCall('invalid', 'npc_input_str', {'text': 'a\0b'}))
+        self.assertEqual(packets, [build_npc_click(npc_id)])
+        bot._dialog.deadline = 0
+        bot._dispatch_dialog()
+        retry = bot._jobs.get_nowait()
+        for job in (first, retry):
+            self.assertIn('Text prompt 1', job.messages[-1]['content'])
+            self.assertIn('Rose', job.messages[-1]['content'])
+        self._dialog_reply(bot, retry, ToolCall('text', 'npc_input_str', {'text': 'Lily'}))
+        self.assertEqual(len(packets), 2)
+        self.assertEqual(packets[-1][8:], b'Lily\0')
+        self.assertNotIn('Lily', bot._prompt_context('Bob'))
+
     def test_long_dialog_pages_do_not_use_up_menu_decisions(self):
         bot, packets, npc_id = self._click_guide()
         with patch.object(bot.client, 'quit_cleanly') as quit_game:
@@ -3081,6 +3154,25 @@ class MemoryTest(unittest.TestCase):
     def test_missing_file_ok(self):
         m = Memory(os.path.join(self.dir.name, 'nope.json'))
         self.assertEqual(m.data, {'players': {}, 'notes': []})
+
+    def test_dialog_notes_are_scoped_to_the_npc_and_current_speaker(self):
+        memory = Memory(self.path)
+        memory.remember('Ask about the bridge.', about='Keeper')
+        memory.remember('Answer a riddle.', about="Keeper's quiz")
+        memory.remember('Take the river path.', about='Keeper’s quest')
+        memory.remember('Other topic', about='Keepers')
+        memory.remember('Keeper uses the north gate.', about='self')
+        memory.remember('Other notes', about='self')
+        memory.remember('The Keeper knows the code.', about='Alice')
+        memory.remember('Private', about='Alice')
+        memory.remember('Keeper is my nickname.', about='Bob')
+        notes = memory.npc_block('KEEPER', sender='Alice')
+        for word in ('bridge', 'riddle', 'river', 'north gate', 'code'):
+            self.assertIn(word, notes)
+        for word in ('Other', 'Private', 'nickname'):
+            self.assertNotIn(word, notes)
+        self.assertEqual(memory.npc_block('Keep'), '')
+        self.assertEqual(memory.npc_block(''), '')
 
 
 if __name__ == '__main__':

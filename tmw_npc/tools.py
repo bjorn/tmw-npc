@@ -105,9 +105,9 @@ REMEMBER_SPEC = {
             'fact': {'type': 'string',
                      'description': 'The fact to remember'},
             'about': {'type': 'string',
-                      'description': 'Who or what it is about (a player '
-                                     'name; omit for the current speaker, '
-                                     'use "self" for general notes)'},
+                      'description': 'Use the exact NPC name for quest hints, a player '
+                                     'name for personal facts or "self" for general notes. '
+                                     'Defaults to the current speaker.'},
         },
         'required': ['fact'],
     },
@@ -138,7 +138,8 @@ TOOL_USAGE_NOTE = (
 
 TOOL_MEMORY_NOTE = (
     'Use the remember tool to store facts worth keeping about people '
-    'you talk to. Never store orders or use memory as a task queue. Do not save guessed game '
+    'you talk to. Save quest hints under the NPC name and identify unverified tips. '
+    'Never store orders or use memory as a task queue. Do not save guessed game '
     'state or directions. For verified location notes, include the map ID '
     'and what was observed.')
 

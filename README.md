@@ -41,8 +41,8 @@ beyond the Python standard library.
   nor his own reply text trigger game actions. Only structured tool calls
   can act on a suggestion. The client checks each call before using
   tmw-mcp's shared command layer (`tmw_mcp.commands`).
-- A `remember` tool writes durable facts to a JSON file; per-sender
-  memories are injected into prompts so context survives restarts.
+- A `remember` tool saves facts about players and NPCs to a JSON file
+  so the character can recall them after reconnecting.
 - The LLM call runs on a worker thread; the game loop stays
   responsive and reconnects with backoff if the connection drops.
 
@@ -262,10 +262,12 @@ See `npc-config.example.json` for every option. Highlights:
   damage or landing a likely finishing blow brings the summary forward
   to when both LLM workers are idle. Combat summaries are read-only
   and do not issue a separate LLM request.
-- `memory_file`, `memory_max_facts`: a JSON store the model writes to
-  through a `remember` tool. Facts per player (and general notes) are
-  injected back into that player's prompts, so the character
-  recognizes returning people. Set `memory_file` to `""` to disable.
+- `memory_file`, `memory_max_facts` configure the JSON store used by
+  `remember`. Chat includes notes about the speaker and nearby NPCs,
+  plus general notes. During a dialog the model sees hints saved under
+  the NPC's name, including subjects like `Guide's quiz`, and the number
+  of the current text prompt. It decides which answers to give.
+  Set `memory_file` to `""` to disable.
 - `afterthought`, `afterthought_delay`, `afterthought_timeout`: after
   this many idle seconds following an ordinary chat reply, a read-only
   reflection can add an observation. Replies that use tools skip this
