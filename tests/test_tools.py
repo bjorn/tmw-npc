@@ -1222,9 +1222,8 @@ class HandleResultTest(unittest.TestCase):
             yield [client._handle_packet(BeingSpawn(456, x=10, y=1))]
             self.assertIn(build_name_request(456), packets)
             yield [client._handle_packet(BeingNameResponse(456, 'Alice'))]
-            for _ in range(4):
-                yield []
             self.assertEqual(client._follow_target_id, 456)
+            self.assertEqual(move.call_args.args, (9, 1))
             bot.handle_event(*client._handle_packet(ChatMessage(456, 'Alice : Npc stop following me')))
             self.assertEqual(client._follow_target_name, 'Alice')
             self._chat_reply(bot, 'follow', {'target': ''})
@@ -1233,8 +1232,9 @@ class HandleResultTest(unittest.TestCase):
 
         stream = events()
         client.process_packets = lambda timeout: next(stream)
-        cmap = CollisionMap('town', 7, 1, [[True] * 7], warps=[(6, 0, 1, 1)])
-        with patch('tmw_mcp.maps.load_collision', return_value=cmap), \
+        maps = {'town': CollisionMap('town', 7, 1, [[True] * 7], warps=[(6, 0, 1, 1)]),
+                'other': CollisionMap('other', 11, 2, [[True] * 11 for _ in range(2)])}
+        with patch('tmw_mcp.maps.load_collision', side_effect=maps.get), \
                 patch.object(client, 'walk_to') as move:
             bot._game_loop()
         self.assertEqual([call.args for call in move.call_args_list],

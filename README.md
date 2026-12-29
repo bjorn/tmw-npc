@@ -183,8 +183,10 @@ See `npc-config.example.json` for every option. Highlights:
   dialog after arriving.
   Needs tmw-mcp 0.1.4 or newer (for `tmw_mcp.commands`).
 - If Inferious chooses to accompany a visible speaker, `follow` tracks
-  them between messages, including through a warp if he sees them leave
-  from a known warp tile. An empty target ends following.
+  them between messages. He aims for a walkable tile next to them and
+  enters a known warp when he sees them disappear on it. He resumes
+  following as soon as he recognizes them after landing, even on the
+  same map. An empty target ends following.
   Losing sight of the player for ten seconds also ends following.
   A new walk, combat action or NPC interaction takes priority.
 - `use` activates one carried usable item by exact `name` or inventory `index`
