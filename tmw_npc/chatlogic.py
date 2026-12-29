@@ -24,11 +24,11 @@ MAX_REPLY_LINES = 4
 _COMMAND_TEXT = re.compile(
     r'(?:^|\s)/[a-z][\w-]*(?=\s|$)|'
     r'\b(?:npc(?:_\w+)?|walk|follow|go_to_exit|reachable_exits|travel_log|map|state|inventory|'
-    r'attack|hunt|stop_attack|equip|use|stat|browse_shop|buy|sell|emote|trade(?:_\w+)?|remember|say|whisper|'
+    r'attack|hunt|stop_attack|equip|use|stat|skill_up|browse_shop|buy|sell|emote|trade(?:_\w+)?|remember|say|whisper|'
     r'storage|deposit|withdraw|pickup|drop|sit|stand|face|respawn|party_reply|exploration|cancel_action)'
     r'\s*(?:\(|\{|[a-z_]+\s*=)|'
     r'^\s*(?:emote|pickup|walk|sit|stand|face|respawn|party_reply|remember|say|whisper)\s*:|'
-    r'<(?:tool_call|function|parameter)[=>]', re.I)
+    r'\bskills\s*(?:\(\s*\)|\{)|<(?:tool_call|function|parameter)[=>]', re.I)
 
 # Asked some idle seconds after a quick reply, on a thinking-enabled
 # call. The model either speaks one more line in character or answers

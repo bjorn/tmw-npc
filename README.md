@@ -74,9 +74,9 @@ The planner waits for matching receipts and combat or movement outcomes;
 submitting a pickup or attack is not proof of a drop or kill. Quest goals
 survive travel and restart. Ordinary NPC menus use the same bounded dialog
 validator as other interactions. The planner can browse shops. Trading
-and stat allocation require a decision in a direct conversation. A task
-stops after repeated failures or forty decisions. Random wandering is
-suspended during a task.
+and spending stat or skill points require a decision in a direct
+conversation. A task stops after repeated failures or forty decisions.
+Random wandering is suspended during a task.
 
 Set `agent_enabled` to false to disable the loop, or adjust `agent_idle_seconds`.
 `agent_file` defaults to `memory_file` plus `.agent.json`; an empty string
@@ -214,6 +214,11 @@ See `npc-config.example.json` for every option. Highlights:
   discuss his build or choose an attribute and target. The controller
   checks the cost and waits for each confirmed increase. The
   model receives one final outcome to report, not one turn per level.
+- Inferious sees his unspent skill points separately from stat points.
+  `skills` lists learned skills, levels, focus and upgrade costs. He can
+  choose `skill_up` for one level at a time during a direct conversation.
+  He waits for confirmation from the server and never retries a timeout
+  automatically. Learning a skill and changing focus still use NPC dialogs.
 - With `cancel_action` Inferious can stop further stat increases, a trip,
   a storage session or a shop visit in the same conversation. It cannot
   undo a transaction already sent to the server.

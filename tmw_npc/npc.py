@@ -60,6 +60,11 @@ from .storage import STORAGE_TOOLS, StorageSession
 from .world import NPC_INTERACTION_RANGE, PRIMER
 
 try:
+    from tmw_mcp.skills import format_skills, skill_name
+except ImportError:  # Older clients have only the point balance.
+    format_skills = None
+
+try:
     from tmw_mcp.items import describe_item
 except ImportError:
     def describe_item(selector):
@@ -118,7 +123,7 @@ DIALOG_MAX_PAGES = 128  # Automatic Next acknowledgements.
 WARP_TIMEOUT = 3.0
 MAX_ROUTE_WARPS = 6
 AMBIENT_CONTEXT_PREFIX = 'Recent public chat (background only, '
-BACKGROUND_TOOLS = {'emote', 'state', 'inventory', 'map', 'reachable_exits'}
+BACKGROUND_TOOLS = {'emote', 'state', 'skills', 'inventory', 'map', 'reachable_exits'}
 AVATAR_SEX = {0: 'female', 1: 'male', 3: 'neutral'}
 
 
@@ -372,6 +377,7 @@ class NpcBot:
 
         self.client: GameClient | None = None
         self._pending_stat: PendingStat | None = None
+        self._pending_skill: LlmResult | None = None
         self._shop: Shop | None = None
         self._walk_turn: WalkTurn | None = None
         self._walk_sequence = 0
@@ -463,6 +469,9 @@ class NpcBot:
                   and data.amount > 0):
                 self._record_recent_event(
                     f'You received {data.amount} x {item_name(data.name_id)}.')
+            elif etype == 'skills':
+                log.info('Learned skills: %d, unspent skill points: %d',
+                         len(data.skills), client.player.skill_point)
             elif etype == 'stat' and data.sp_type == SP_ZENY:
                 delta = data.value - self._last_zeny
                 self._last_zeny = data.value
@@ -1702,7 +1711,8 @@ class NpcBot:
                                  failed=a.waiting != 'timer')
             return
         if (a.job or now < a.due or self.pending or self._llm_pending or self._dialog
-                or self._shop or self._pending_stat or self._pending_drop or self._walk_turn or self._offline
+                or self._shop or self._pending_stat or self._pending_skill or self._pending_drop
+                or self._walk_turn or self._offline
                 or self.client.npc_dialog_open or self.client._auto_attack_target
                 or self.client._hunt_type or self.client._path_goal is not None):
             return
@@ -1779,7 +1789,7 @@ class NpcBot:
             return
         # A background decision is not authorization to interrupt another action.
         c = self.client
-        if (self._dialog or self._walk_turn or self._shop or self._pending_stat or
+        if (self._dialog or self._walk_turn or self._shop or self._pending_stat or self._pending_skill or
                 c.npc_dialog_open or c._hunt_type or c._auto_attack_target or
                 goal.map_name != c.player.map_name):
             self._pause_agent()
@@ -2065,6 +2075,39 @@ class NpcBot:
                      channel, len(reply.encode('utf-8')), budget)
         return fitted
 
+    def _check_skill_result(self):
+        res = self._pending_skill
+        if res is None:
+            return
+        request = self.client.last_skill_raise
+        if request.pending:
+            return
+        self._pending_skill = None
+        name = skill_name(request.skill_id)
+        if request.acknowledged:
+            text = f'I raised {name} to level {request.level}.'
+            if request.points_left is not None:
+                unit = 'point' if request.points_left == 1 else 'points'
+                text += f' I have {request.points_left} skill {unit} left.'
+        else:
+            text = f'I could not confirm an increase in {name}.'
+        self._record_recent_event(text)
+        log.info('Skill result: %s', text)
+        if not self._considering(res):
+            self._send_allocation_result(res, text)
+
+    def _send_allocation_result(self, res, text):
+        if self.password:
+            text = text.replace(self.password, '[redacted]')
+        reply = self._send_answer(res.channel, res.sender, text, res.key)
+        if not reply:
+            return
+        history = self.histories.setdefault(res.key, [])
+        if not res.rounds:
+            history.append({'role': 'user', 'content': res.user_text})
+        history.append({'role': 'assistant', 'content': reply})
+        self.histories[res.key] = trim_history(history, self.cfg['history_length'])
+
     def _check_stat_result(self):
         pending = self._pending_stat
         if pending is None:
@@ -2312,9 +2355,13 @@ class NpcBot:
                     elif highest > value:
                         ranges.append(f'{name} {value + 1} to {highest}')
                 if ranges:
-                    parts.append(f'With {p.status_point} points, any target in one of these '
+                    parts.append(f'With {p.status_point} stat points, any target in one of these '
                                  'ranges is affordable. They share one budget. '
                                  + ', '.join(ranges) + '. Do not guess costs.')
+            if format_skills:
+                parts.append(format_skills(client))
+            else:
+                parts.append(f'Unspent skill points: {p.skill_point}.')
         return '\n\n'.join(parts)
 
     def _dispatch_chime(self) -> None:
@@ -2462,12 +2509,7 @@ class NpcBot:
             if (res.error or res.tool_calls or not reply or self.password and self.password in reply
                     or set(re.findall(r'\d+', reply)) - set(re.findall(r'\d+', verified))):
                 reply = verified
-            reply = self._send_answer(res.channel, res.sender, reply, res.key)
-            if not reply:
-                return
-            self.histories[res.key] = trim_history(self.histories.get(res.key, []) + [
-                {'role': 'user', 'content': res.user_text}, {'role': 'assistant', 'content': reply}],
-                self.cfg['history_length'])
+            self._send_allocation_result(res, reply)
             return
         if res.kind == 'agent':
             self._agent_result(res)
@@ -2507,7 +2549,7 @@ class NpcBot:
                 self._continue_route(walk, res)
                 return
 
-        standalone = SHOP_TOOLS | {'drop', 'exploration', 'cancel_action'}
+        standalone = SHOP_TOOLS | {'drop', 'exploration', 'cancel_action', 'skill_up'}
         if any(tc.name in standalone for tc in res.tool_calls):
             if res.kind != 'reply':
                 return
@@ -2585,14 +2627,24 @@ class NpcBot:
                         result = 'Error: dialog responses require an active NPC turn'
                 elif self._dialog and tc.name in {
                         'walk', 'go_to_exit', 'follow', 'pickup', 'attack', 'hunt',
-                        'respawn', 'use', 'stat'}:
+                        'respawn', 'use', 'stat', 'skill_up'}:
                     result = 'Error: finish the NPC dialog before taking that action'
+                elif tc.name == 'skill_up':
+                    if self._pending_skill or self._pending_stat or client.npc_dialog_open:
+                        result = 'Error: finish the current interaction before spending skill points'
+                    else:
+                        result = run_tool(client, tc.name, tc.arguments, channel=res.channel,
+                                          sender=res.sender, cfg=self.cfg)
+                        if not result.startswith(('Error', 'BLOCKED')):
+                            self._pending_skill = res
+                            log.info('Skill decision: %s', result)
+                            return
                 elif tc.name == 'stat':
                     stat = tc.arguments.get('stat_name')
                     stat = stat.lower() if isinstance(stat, str) else ''
                     before = getattr(client.player, STAT_FIELDS[stat]) if stat in STAT_FIELDS else 0
                     end = tc.arguments.get('target', before + 1)
-                    if self._pending_stat or len(res.tool_calls) != 1:
+                    if self._pending_stat or self._pending_skill or len(res.tool_calls) != 1:
                         result = 'Error: stat allocation requires a current, standalone decision'
                     elif (not before or type(end) is not int or not before < end <= MAX_BASE_STAT or
                           tc.arguments.keys() - {'stat_name', 'target'}):
@@ -2823,6 +2875,7 @@ class NpcBot:
             self._closed_dialog = None
             self._walk_turn = None
             self._pending_stat = None
+            self._pending_skill = None
             self._pending_drop = None
             self._shop = None
             if self.agent:
@@ -2919,6 +2972,7 @@ class NpcBot:
             if client._path_goal is None and client._walk_dest is not None:
                 client._snap_walk_position()
             self._check_stat_result()
+            self._check_skill_result()
             if self._pending_drop and time.monotonic() >= self._pending_drop.deadline:
                 self._finish_drop('Drop outcome unconfirmed. I will not resend the request.')
             self._check_shop_timeout()

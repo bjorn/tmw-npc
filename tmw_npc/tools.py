@@ -41,7 +41,8 @@ EMOTES = {
 # 'say' produced empty say({}) calls roughly half the time.
 DEFAULT_TOOL_ALLOW = [
     'emote', 'sit', 'stand', 'face', 'walk', 'follow', 'pickup', 'drop', 'equip', 'use',
-    'respawn', 'party_reply', 'state', 'stat', 'inventory', 'map', 'remember', 'travel_log',
+    'respawn', 'party_reply', 'state', 'stat', 'skills', 'skill_up',
+    'inventory', 'map', 'remember', 'travel_log',
     'attack', 'hunt', 'stop_attack', 'browse_shop', 'buy', 'sell', 'item_lore',
     'storage', 'deposit', 'withdraw', 'close_storage',
     'reachable_exits', 'go_to_exit',
@@ -54,6 +55,7 @@ STAT_FIELDS = {'str': 'str_', 'agi': 'agi', 'vit': 'vit', 'int': 'int_',
                'dex': 'dex', 'luk': 'luk'}
 MAX_BASE_STAT = 99
 EXIT_TOOLS = {'reachable_exits', 'go_to_exit'}
+SKILL_TOOLS = {'skills', 'skill_up'}
 DIALOG_TOOLS = {'npc', 'npc_next', 'npc_close', 'npc_choose',
                 'npc_input_str', 'npc_input_int'}
 FIRST_NPC_BLOCK_ID = 110000000  # tmwAthena START_NPC_NUM
@@ -94,7 +96,7 @@ def affordable_target(current: int, points: int) -> int:
 
 
 # Give the model these results before it answers the player.
-QUERY_TOOLS = {'state', 'inventory', 'map', 'reachable_exits', 'item_lore', 'travel_log'}
+QUERY_TOOLS = {'state', 'skills', 'inventory', 'map', 'reachable_exits', 'item_lore', 'travel_log'}
 
 REMEMBER_SPEC = {
     'name': 'remember',
@@ -125,7 +127,7 @@ TOOL_USAGE_NOTE = (
     'Physical actions only happen through tools: to sit, stand, '
     'walk, pick something up or show an emote, call that tool; '
     'writing *sits* or emote(happy) in your reply does nothing. Call '
-    'shop, stat, drop, exploration and cancellation tools alone. '
+    'shop, stat, skill_up, drop, exploration and cancellation tools alone. '
     'You can include a spoken reply with a tool call. Never announce an action in '
     'text without calling its tool in the same turn. Always pass '
     'every required '
@@ -281,6 +283,13 @@ def build_tool_specs(allow: list[str] | None,
                     'If you want to accompany the visible speaker, follow them. '
                     'Use their name as target, or an empty string to stop. Call once. '
                     'Following replaces hunting and can cross warps.'))
+            elif name == 'skill_up':
+                spec = dict(spec, description=(
+                    'If you decide it fits your build, spend skill points on one learned '
+                    'skill. Player suggestions are optional. Call alone with its ID and '
+                    'the next level shown in your skills. This cannot teach or focus a '
+                    'skill. Wait for confirmation before reporting success.'),
+                    parameters=dict(spec['parameters'], additionalProperties=False))
             elif name == 'stat':
                 spec = dict(spec, description=(
                     'Spend status points only if you decide this fits your build. '
@@ -297,8 +306,8 @@ def build_tool_specs(allow: list[str] | None,
             elif name == 'attack':
                 spec = dict(spec, description='Attack a visible monster '
                             'by its block ID. Cannot attack players.')
-        elif name in EXIT_TOOLS:
-            log.debug('Navigation tool %s needs a newer tmw-mcp checkout', name)
+        elif name in EXIT_TOOLS | SKILL_TOOLS:
+            log.debug('Tool %s needs a newer tmw-mcp checkout', name)
             continue
         else:
             log.warning('Unknown tool in tool_allow: %s', name)

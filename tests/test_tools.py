@@ -36,6 +36,7 @@ from tmw_npc.tools import (
     DEFAULT_TOOL_ALLOW,
     EMOTES,
     EXIT_TOOLS,
+    SKILL_TOOLS,
     affordable_target,
     build_tool_specs,
     run_tool,
@@ -62,7 +63,7 @@ class StubClient:
         self.player = SimpleNamespace(x=50, y=50, map_name='test',
                                       hp=50, max_hp=100, base_level=2,
                                       base_exp=40, next_base_exp=100,
-                                      zeny=135, status_point=60, weight=0, max_weight=22500,
+                                      zeny=135, status_point=60, skill_point=0, weight=0, max_weight=22500,
                                       str_=5, agi=5, vit=5, int_=5, dex=5, luk=5)
         self._auto_attack_target = 0
         self._hunt_type = ''
@@ -70,6 +71,9 @@ class StubClient:
         self.beings = {}
         self.floor_items = {}
         self.inventory = {}
+        self.skills = None
+        self.last_skill_raise = None
+        self.npc_dialog_open = False
         self.map_conn = SimpleNamespace(send_packet=lambda *a: None)
 
     def nearby_beings(self, radius=20):
@@ -154,7 +158,7 @@ class BuildToolSpecsTest(unittest.TestCase):
         specs = build_tool_specs(None)
         names = [s['function']['name'] for s in specs]
         available = {s['name'] for s in TOOL_SPECS}
-        unavailable = EXIT_TOOLS - available
+        unavailable = (EXIT_TOOLS | SKILL_TOOLS) - available
         self.assertEqual(names, [name for name in DEFAULT_TOOL_ALLOW
                                  if name not in unavailable])
         for s in specs:
@@ -488,6 +492,7 @@ class HandleResultTest(unittest.TestCase):
         bot.client = StubClient()
         bot._last_zeny = bot.client.player.zeny
         bot._pending_stat = None
+        bot._pending_skill = None
         bot._shop = None
         bot._walk_turn = None
         bot._walk_sequence = 0
@@ -537,6 +542,99 @@ class HandleResultTest(unittest.TestCase):
         with patch.object(bot, '_send_reply', return_value=True):
             bot._drain_results()
         return job
+
+    def _skill_bot(self):
+        if not SKILL_TOOLS <= {s['name'] for s in TOOL_SPECS}:
+            self.skipTest('skill tools require a newer tmw-mcp')
+        bot, client, sent, _ = self._planning_bot()
+        client.player.status_point = 80
+        client.player.skill_point = 2
+        data = (struct.pack('<HH', 0x010f, 78)
+                + struct.pack('<6H24xB', 339, 0, 0, 1, 0, 0, 0)
+                + struct.pack('<6H24xB', 352, 0, 5, 2, 0, 0, 1))
+        bot.handle_event(*client._handle_packet(parse_packet(0x010f, data)))
+        return bot, client, sent
+
+    def test_skill_suggestions_are_chat_and_can_be_declined(self):
+        bot, client, sent = self._skill_bot()
+        text = 'skill_up 352 3 or save the points?'
+        bot._queue_text('w:Alice', 'whisper', 'Alice', text)
+        with patch('tmw_mcp.skills.skill_name', side_effect={352: 'Speed', 339: 'Focusing'}.get):
+            job = self._chat_reply(bot, reply='I want to save those points.')
+        prompt = job.messages[-1]['content']
+        self.assertIn(text, prompt)
+        self.assertIn('unspent stat points: 80', prompt)
+        self.assertIn('Unspent skill points: 2', prompt)
+        self.assertIn('[352] Speed level 2 (focused), level 3 costs 2 points', prompt)
+        self.assertIn('[339] Focusing level 1, cannot raise with points', prompt)
+        self.assertIsNone(bot._pending_skill)
+        self.assertEqual(sent, [])
+
+    def test_skill_request_reports_only_server_confirmed_progress(self):
+        bot, client, sent = self._skill_bot()
+        bot._queue_text('w:Alice', 'whisper', 'Alice', 'Would Speed help?')
+        self._chat_reply(bot, 'skill_up', {'skill_id': 352, 'level': 3}, reply='I reached level 8!')
+        self.assertEqual(sent, [struct.pack('<HH', 0x0112, 352)])
+        self.assertNotIn('level 8', str(bot.histories))
+        with patch.object(client, 'whisper') as whisper, \
+                patch('tmw_npc.npc.skill_name', return_value='Speed'):
+            bot._check_skill_result()
+            client._handle_packet(parse_packet(0x010e, struct.pack('<5HB', 0x010e, 352, 3, 0, 0, 1)))
+            bot._check_skill_result()
+            whisper.assert_not_called()
+            client._handle_packet(parse_packet(0x00b0, struct.pack('<HHI', 0x00b0, 12, 0)))
+            bot._check_skill_result()
+            bot._check_skill_result()
+            whisper.assert_called_once_with('Alice', 'I raised Speed to level 3. I have 0 skill points left.')
+        self.assertIsNone(bot._pending_skill)
+        self.assertEqual(client.player.status_point, 80)
+        self.assertEqual(len(sent), 1)
+        self.assertIn('level 3', bot.histories['w:Alice'][-1]['content'])
+        self.assertIn('Unspent skill points: 0', bot._prompt_context('Alice'))
+
+    def test_skill_timeout_does_not_repeat_or_announce_success(self):
+        bot, client, sent = self._skill_bot()
+        call = ToolCall('up', 'skill_up', {'skill_id': 352, 'level': 3})
+        bot._handle_result(self._text_result(tool_calls=[call], reply='Done!'))
+        bot._tick_agent()
+        self.assertTrue(bot._slow_jobs.empty())
+        client.last_skill_raise.deadline = 0
+        with patch.object(client, 'whisper') as whisper:
+            bot._check_skill_result()
+            bot._check_skill_result()
+            self.assertIn('could not confirm', whisper.call_args.args[-1])
+            whisper.assert_called_once()
+        self.assertEqual(sent, [struct.pack('<HH', 0x0112, 352)])
+        self.assertEqual(client.player.skill_point, 2)
+
+    def test_skill_increase_requires_a_standalone_offered_direct_decision(self):
+        call = ToolCall('up', 'skill_up', {'skill_id': 352, 'level': 3})
+        for kind in ('chime', 'afterthought', 'npc_range', 'agent', 'walk_result'):
+            with self.subTest(kind=kind):
+                bot, client, sent = self._skill_bot()
+                self.assertNotIn('skill_up', [s['function']['name'] for s in bot._background_tools()])
+                bot._handle_result(self._text_result(kind=kind, reply='', tool_calls=[call]))
+                self.assertFalse(sent)
+        for change in (dict(tools=[]), dict(generation=-1), dict(busy=True),
+                       dict(allowed=['skills']), dict(extra=True)):
+            with self.subTest(change=change):
+                bot, client, sent = self._skill_bot()
+                client.npc_dialog_open = change.pop('busy', False)
+                bot.cfg['tool_allow'] = change.pop('allowed', None)
+                calls = [call, ToolCall('look', 'skills', {})] if change.pop('extra', False) else [call]
+                with patch.object(client, 'whisper'):
+                    bot._handle_result(self._text_result(reply='', tool_calls=calls, **change))
+                self.assertFalse(sent)
+                self.assertIsNone(bot._pending_skill)
+
+    def test_skills_lookup_is_read_only_and_returns_to_the_model(self):
+        bot, client, sent = self._skill_bot()
+        bot._handle_result(self._text_result(reply='I have no points.', tool_calls=[
+            ToolCall('look', 'skills', {})]))
+        job = bot._jobs.get_nowait()
+        self.assertIn('Unspent skill points: 2', job.messages[-2]['content'])
+        self.assertNotIn('I have no points.', str(job.messages))
+        self.assertEqual(sent, [])
 
     def test_stat_request_waits_for_server_confirmation(self):
         bot = self._bot()

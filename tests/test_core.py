@@ -316,9 +316,11 @@ class CleanReplyTest(unittest.TestCase):
 
     def test_tool_syntax_is_filtered_but_normal_sentences_survive(self):
         for line in ('emote(happy)', 'pickup: Shorts #5', '<tool_call>sit</tool_call>',
+                     'skills()', 'skill_up(skill_id=352, level=3)',
                      'exploration(action="pause")', 'cancel_action {"action":"shop"}'):
             self.assertEqual(clean_reply(line, 200), '')
-        for line in ('Sit down? No thanks.', 'Walk over there? Why?', 'Say hello for me.'):
+        for line in ('Sit down? No thanks.', 'Walk over there? Why?', 'Say hello for me.',
+                     'My skills (Speed and Focusing) are still level 1.'):
             self.assertEqual(clean_reply(line, 200), line)
 
 
