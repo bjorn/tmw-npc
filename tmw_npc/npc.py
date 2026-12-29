@@ -112,7 +112,8 @@ COMBAT_FINISHING_HIT_WINDOW = 2.0
 DIALOG_RETRY_DELAY = 3.0
 DIALOG_PACKET_TIMEOUT = 10.0
 DIALOG_MAX_ATTEMPTS = 3
-DIALOG_MAX_STEPS = 20
+DIALOG_MAX_STEPS = 20  # Menu, input and storage decisions.
+DIALOG_MAX_PAGES = 128  # Automatic Next acknowledgements.
 WARP_TIMEOUT = 3.0
 MAX_ROUTE_WARPS = 6
 AMBIENT_CONTEXT_PREFIX = 'Recent public chat (background only, '
@@ -182,6 +183,7 @@ class DialogSession:
     job_key: str = ''
     attempts: int = 0
     steps: int = 0
+    pages: int = 0
     error: str = ''
     label: str = ''
     selections: list[str] = field(default_factory=list)
@@ -649,7 +651,7 @@ class NpcBot:
 
     def _handle_npc_range_notice(self, message: str) -> bool:
         dialog = self._dialog
-        if (dialog is None or dialog.request is None or dialog.steps
+        if (dialog is None or dialog.request is None or dialog.steps or dialog.pages
                 or dialog.action or dialog.range_feedback
                 or self.client.npc_id != dialog.npc_id):
             return False
@@ -1061,7 +1063,7 @@ class NpcBot:
         if self._considering(dialog.request):
             return
         agent = dialog.request.kind == 'agent'
-        # Reserve three steps for Next, a menu choice and Close at a banker.
+        # Leave room for follow-up menus at a banker.
         if ((not window.pending and dialog.steps >= DIALOG_MAX_STEPS - 3)
                 or client.storage_status is None or client.npc_id not in (0, dialog.npc_id)
                 or (agent and not self._current_agent_request(dialog.request))):
@@ -1174,7 +1176,7 @@ class NpcBot:
             return
         client = self.client
         # Give a real dialog following public speech the full response window.
-        if (dialog.public_reply and not dialog.action and not dialog.steps
+        if (dialog.public_reply and not dialog.action and not dialog.steps and not dialog.pages
                 and client.npc_id == dialog.npc_id and not client.npc_dialog):
             self._dialog = None
             client._reset_npc_dialog()
@@ -1182,8 +1184,8 @@ class NpcBot:
             if self._current_agent_request(dialog.request):
                 self._agent_wake(f'{dialog.label} answered in public chat.')
             return
-        if not dialog.action or dialog.steps >= DIALOG_MAX_STEPS:
-            self._abort_dialog('no dialog response or step limit reached')
+        if not dialog.action:
+            self._abort_dialog('no dialog response')
             return
         if client.npc_id != dialog.npc_id:
             self._abort_dialog('active NPC changed')
@@ -1199,6 +1201,9 @@ class NpcBot:
             return
         if dialog.action in ('npc_next', 'npc_close'):
             closing = dialog.action == 'npc_close'
+            if not closing and dialog.pages >= DIALOG_MAX_PAGES:
+                self._abort_dialog('dialog page limit reached')
+                return
             if not (client.npc_waiting_close if closing else client.npc_waiting_next):
                 self._abort_dialog('dialog state changed')
                 return
@@ -1219,9 +1224,12 @@ class NpcBot:
                 elif self._current_agent_request(dialog.request):
                     self._agent_wake(f'Dialog with {dialog.label} closed.')
             else:
-                dialog.steps += 1
+                dialog.pages += 1
                 dialog.action = ''
                 dialog.deadline = time.monotonic() + DIALOG_PACKET_TIMEOUT
+            return
+        if dialog.steps >= DIALOG_MAX_STEPS:
+            self._abort_dialog('dialog decision limit reached')
             return
         lines = client.npc_dialog[-12:]
         choices = []

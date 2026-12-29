@@ -229,8 +229,9 @@ See `npc-config.example.json` for every option. Highlights:
 - `npc` opens dialog with a visible NPC during a direct reply. The bot
   also handles server-triggered dialog during requested walks. Each new
   menu or input prompt goes to the model privately. Next and Close
-  are acknowledged directly when the server requests them. An
-  invalid response or missing tool call is retried after three seconds.
+  are acknowledged directly when the server requests them. A dialog
+  allows up to 128 Next pages and 20 menu, input or storage decisions.
+  An invalid response or missing tool call is retried after three seconds.
   After three failed attempts at the same step, it cancels the menu or
   reconnects if there is no safe cancel.
   A rolling in-memory timeline gives later chat turns the NPC's

@@ -2440,6 +2440,55 @@ class HandleResultTest(unittest.TestCase):
             self.assertTrue(bot._relogin)
             self.assertEqual(packets[-1], build_npc_menu_choice(npc_id, 2))
 
+    def test_long_dialog_pages_do_not_use_up_menu_decisions(self):
+        bot, packets, npc_id = self._click_guide()
+        with patch.object(bot.client, 'quit_cleanly') as quit_game:
+            for _ in range(40):
+                bot.handle_event(*bot.client._handle_packet(NpcNext(npc_id=npc_id)))
+                bot._dispatch_dialog()
+            quit_game.assert_not_called()
+        self.assertEqual(packets[1:], [build_npc_next(npc_id)] * 40)
+        self.assertTrue(bot._jobs.empty())
+        bot.handle_event(*bot.client._handle_packet(NpcChoice(
+            npc_id=npc_id, choices=['Ready', 'Wait'])))
+        bot._dispatch_dialog()
+        self._dialog_reply(bot, bot._jobs.get_nowait(), ToolCall('c', 'npc_choose', {'choice': 1}))
+        self.assertEqual(packets[-1], build_npc_menu_choice(npc_id, 1))
+        self.assertFalse(bot._relogin)
+
+    @patch('tmw_npc.npc.DIALOG_MAX_STEPS', 1)
+    def test_last_decision_can_finish_pages_and_close_or_cancel_another_menu(self):
+        for closing in (True, False):
+            with self.subTest(closing=closing):
+                bot, packets, npc_id = self._open_menu()
+                bot._dispatch_dialog()
+                self._dialog_reply(bot, bot._jobs.get_nowait(),
+                                   ToolCall('c', 'npc_choose', {'choice': 1}))
+                bot.handle_event(*bot.client._handle_packet(NpcNext(npc_id=npc_id)))
+                with patch.object(bot.client, 'quit_cleanly') as quit_game:
+                    bot._dispatch_dialog()
+                    end = (NpcClose(npc_id=npc_id) if closing else
+                           NpcChoice(npc_id=npc_id, choices=['Another round']))
+                    bot.handle_event(*bot.client._handle_packet(end))
+                    bot._dispatch_dialog()
+                    quit_game.assert_not_called()
+                self.assertEqual(packets[2:], [
+                    build_npc_next(npc_id),
+                    build_npc_close(npc_id) if closing else build_npc_menu_choice(npc_id, 255)])
+                self.assertTrue(bot._jobs.empty())
+                self.assertIsNone(bot._dialog)
+
+    @patch('tmw_npc.npc.DIALOG_MAX_PAGES', 2)
+    def test_endless_next_pages_are_bounded(self):
+        bot, packets, npc_id = self._click_guide()
+        with patch.object(bot.client, 'quit_cleanly') as quit_game:
+            for _ in range(3):
+                bot.handle_event(*bot.client._handle_packet(NpcNext(npc_id=npc_id)))
+                bot._dispatch_dialog()
+            quit_game.assert_called_once_with()
+        self.assertIsNone(bot._dialog)
+        self.assertEqual(packets[1:], [build_npc_next(npc_id)] * 2)
+
     def test_every_call_gets_a_tool_message(self):
         bot = self._bot()
         assistant_msg = {'role': 'assistant', 'content': '',
