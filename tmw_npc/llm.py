@@ -11,6 +11,7 @@ import json
 import logging
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import timezone
@@ -115,8 +116,11 @@ class ChatClient:
         if tools:
             payload['tools'] = tools
         if self.disable_thinking or kind in ('chime', 'probe'):
-            # Keep routine chat from spending tokens on hidden reasoning.
-            payload['chat_template_kwargs'] = {'enable_thinking': False}
+            if urllib.parse.urlsplit(self.endpoint).hostname == 'inference.hetzner.com':
+                # GLM 5.3 falls back to maximum effort for unsupported levels, including none.
+                payload['reasoning_effort'] = 'low'
+            else:
+                payload['chat_template_kwargs'] = {'enable_thinking': False}
         body = json.dumps(payload).encode('utf-8')
         req = urllib.request.Request(
             self.endpoint,
@@ -166,11 +170,14 @@ class ChatClient:
                 raise
             finally:
                 ms = round((time.monotonic() - timer) * 1000)
-                details = usage.get('prompt_tokens_details')
+                prompt = usage.get('prompt_tokens_details')
+                completion = usage.get('completion_tokens_details')
                 counts = (usage.get('prompt_tokens'),
-                          details.get('cached_tokens') if isinstance(details, dict) else None,
-                          usage.get('completion_tokens'))
-                log.info('LLM turn=%s attempt=%d status=%s latency_ms=%d input=%s cached=%s output=%s',
+                          prompt.get('cached_tokens') if isinstance(prompt, dict) else None,
+                          usage.get('completion_tokens'),
+                          completion.get('reasoning_tokens') if isinstance(completion, dict) else None)
+                log.info('LLM turn=%s attempt=%d status=%s latency_ms=%d '
+                         'input=%s cached=%s output=%s reasoning=%s',
                          kind, attempt + 1, status, ms, *(n if type(n) is int else None for n in counts))
                 if self.api_log is not None:
                     self.api_log.record(kind, attempt + 1, started, ms, status, body.decode(), raw, error)

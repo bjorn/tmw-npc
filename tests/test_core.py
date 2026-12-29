@@ -48,6 +48,31 @@ class ChatClientTest(unittest.TestCase):
                              None if kind == 'afterthought' else {'enable_thinking': False})
 
     @patch('tmw_npc.llm.urllib.request.urlopen')
+    def test_fast_hetzner_calls_request_low_reasoning(self, urlopen):
+        for kind, fast, expected in [('reply', True, 'low'), ('stat_result', True, 'low'),
+                                     ('dialog', True, 'low'), ('chime', False, 'low'),
+                                     ('probe', False, 'low'), ('reply', False, None),
+                                     ('afterthought', False, None), ('agent', False, None)]:
+            with self.subTest(kind=kind, fast=fast):
+                client = ChatClient(DEFAULTS['llm_endpoint'], DEFAULTS['llm_model'],
+                                    'token', disable_thinking=fast)
+                urlopen.return_value = io.BytesIO(b'{"choices":[{"message":{"content":"hi"}}]}')
+                client.complete([], kind=kind)
+                payload = json.loads(urlopen.call_args.args[0].data)
+                self.assertEqual(payload.get('reasoning_effort'), expected)
+                self.assertNotIn('chat_template_kwargs', payload)
+
+    @patch('tmw_npc.llm.urllib.request.urlopen')
+    def test_other_backends_keep_their_chat_template_setting(self, urlopen):
+        client = ChatClient(self.client.endpoint, DEFAULTS['llm_model'], 'token',
+                            disable_thinking=True)
+        urlopen.return_value = io.BytesIO(b'{"choices":[{"message":{"content":"hi"}}]}')
+        client.complete([])
+        payload = json.loads(urlopen.call_args.args[0].data)
+        self.assertNotIn('reasoning_effort', payload)
+        self.assertEqual(payload['chat_template_kwargs'], {'enable_thinking': False})
+
+    @patch('tmw_npc.llm.urllib.request.urlopen')
     def test_timeout_types_are_preserved_without_repeating_requests(self, urlopen):
         for error in (TimeoutError(), URLError(TimeoutError())):
             with self.subTest(error=error):
@@ -87,11 +112,12 @@ class ChatClientTest(unittest.TestCase):
             self.client.api_log = audit
             raw = {'choices': [{'message': {'content': secret, 'reasoning_content': 'reason'}}],
                    'usage': {'prompt_tokens': 351, 'completion_tokens': 7,
-                             'prompt_tokens_details': {'cached_tokens': 30}}}
+                             'prompt_tokens_details': {'cached_tokens': 30},
+                             'completion_tokens_details': {'reasoning_tokens': 5}}}
             urlopen.side_effect = [self.http_error(503), io.BytesIO(json.dumps(raw).encode())]
             with self.assertLogs('tmw_npc.llm', level='INFO') as logs:
                 self.client.complete([{'role': 'user', 'content': secret}], kind='agent')
-            self.assertIn('input=351 cached=30 output=7', ' '.join(logs.output))
+            self.assertIn('input=351 cached=30 output=7 reasoning=5', ' '.join(logs.output))
             with closing(sqlite3.connect(audit.path)) as db:
                 rows = list(db.execute('SELECT turn, attempt, status, request, response FROM requests ORDER BY id'))
             self.assertEqual([r[:3] for r in rows], [('agent', 1, 503), ('agent', 2, 200)])

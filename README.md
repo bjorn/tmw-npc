@@ -150,8 +150,10 @@ See `npc-config.example.json` for every option. Highlights:
 - `system_prompt` / `system_prompt_file`: personality. A literal
   `{name}` in the prompt is replaced by the character name.
 - `llm_model`, `llm_endpoint`, `llm_token_env`: the backend.
-  `llm_disable_thinking` (default true) sends
-  `chat_template_kwargs.enable_thinking=false` to keep replies fast.
+  `llm_disable_thinking` (default true) requests `reasoning_effort=low`
+  on Hetzner for fast replies. GLM 5.3 Flash can still use some
+  reasoning tokens. Other endpoints receive
+  `chat_template_kwargs.enable_thinking=false`.
 - After `llm_fail_threshold` consecutive failures (default three),
   Inferious logs out and checks for recovery every `llm_probe_interval`
   seconds (default 300). If the last failure was a timeout, he first

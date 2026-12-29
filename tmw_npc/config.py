@@ -39,8 +39,7 @@ DEFAULTS: dict = {
     'llm_token_env': 'HETZNER_INFERENCE_TOKEN',
     'llm_timeout': 30.0,
     'api_debug_log': True,
-    # Send chat_template_kwargs.enable_thinking=false. On by default:
-    # reasoning traces only slow a chat NPC down.
+    # Prefer fast replies. Hetzner's GLM uses low reasoning effort.
     'llm_disable_thinking': True,
 
     # Afterthought pass: this many idle seconds after a quick reply,
