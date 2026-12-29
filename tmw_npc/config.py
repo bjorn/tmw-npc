@@ -90,7 +90,7 @@ DEFAULTS: dict = {
     'agent_file': None,
     'tool_allow': None,
     'max_tool_calls': 6,        # tool calls executed per completion
-    'tool_rounds': 1,         # follow-up calls for query tool results
+    'tool_rounds': 1,         # follow-ups with tools, zero disables follow-ups
     'reply_retries': 1,       # re-ask the model when a reply is garbled
 
     # Long-term memory: the remember tool writes facts here, and they

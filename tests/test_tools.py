@@ -1,5 +1,6 @@
 """Unit tests for tool specs, dispatch, llm parsing, and memory."""
 
+import io
 import json
 import os
 import queue
@@ -203,6 +204,15 @@ class BuildToolSpecsTest(unittest.TestCase):
 class RunToolTest(unittest.TestCase):
     def setUp(self):
         self.client = StubClient()
+
+    def test_map_identifies_blocked_tiles_without_guessing_the_terrain(self):
+        self.client.player.x = self.client.player.y = 1
+        cmap = CollisionMap('test', 3, 3, [[True, True, False] for _ in range(3)])
+        with patch('tmw_mcp.commands.load_collision', return_value=cmap):
+            result = run_tool(self.client, 'map', {'radius': 1}, channel='whisper',
+                              sender='Alice', cfg=CFG)
+        self.assertIn('.@#', result)
+        self.assertIn('# is blocked', result)
 
     def test_combat_tools_target_monsters_and_stop(self):
         self.client.beings = {
@@ -2560,6 +2570,28 @@ class HandleResultTest(unittest.TestCase):
         bot._handle_result(self._text_result(reply='', retries=1))
         self.assertTrue(bot._jobs.empty())
 
+    @patch('tmw_npc.llm.urllib.request.urlopen')
+    def test_blank_final_text_retries_only_the_explanation(self, urlopen):
+        bot = self._bot()
+        llm = ChatClient('https://example.com', 'test', 'token')
+        bot._handle_result(self._text_result(
+            reply='', rounds=1, tool_calls=[ToolCall('check', 'inventory', {})]))
+        final = bot._jobs.get_nowait()
+        urlopen.side_effect = [
+            io.BytesIO(json.dumps(completion_data({'content': None})).encode()),
+            io.BytesIO(json.dumps(completion_data({'content': 'My bag is empty.'})).encode()),
+        ]
+        bot._results.put(bot._run_job(llm, final))
+        bot._drain_results()
+        retry = bot._jobs.get_nowait()
+        self.assertEqual(retry.retries, 1)
+        self.assertIsNone(retry.tools)
+        self.assertEqual(retry.messages, final.messages)
+        bot._results.put(bot._run_job(llm, retry))
+        bot._drain_results()
+        self.assertEqual(bot.client.calls, [('whisper', 'Alice', 'My bag is empty.')])
+        self.assertTrue(bot._jobs.empty())
+
     def test_llm_errors_trip_circuit_breaker(self):
         bot = self._bot()
         for _ in range(3):
@@ -2897,6 +2929,63 @@ class HandleResultTest(unittest.TestCase):
             rounds=job.rounds, reply='The closest exit is at (54, 60).'))
         self.assertEqual(bot.client.calls,
                          [('whisper', 'Alice', 'The closest exit is at (54, 60).')])
+
+    def test_last_lookup_gets_a_text_only_answer_with_both_results(self):
+        bot = self._bot()
+        bot.cfg['debounce_seconds'] = 0
+        bot._queue_text('w:Alice', 'whisper', 'Alice', 'Can you get to the dock?')
+        bot._dispatch_pending()
+        llm = ChatClient('https://example.com', 'test', 'token')
+
+        def finish(job, content='', *calls):
+            message = {'role': 'assistant', 'content': content}
+            if calls:
+                message['tool_calls'] = calls
+            response = parse_completion(completion_data(message))
+            with patch.object(llm, 'complete', return_value=response):
+                bot._results.put(bot._run_job(llm, job))
+            bot._drain_results()
+
+        with patch('tmw_npc.npc.run_tool', side_effect=[
+                'Error: the pier is blocked', 'A ferry is visible at (12, 27).']) as run:
+            finish(bot._jobs.get_nowait(), '', tool_call('walk', {'x': 1, 'y': 2}, 'walk'))
+            lookup = bot._jobs.get_nowait()
+            self.assertTrue(lookup.tools)
+            finish(lookup, 'I reached the dock!', tool_call('map', {}, 'map'))
+            self.assertFalse(bot.client.calls)
+            final = bot._jobs.get_nowait()
+            self.assertIsNone(final.tools)
+            self.assertEqual(final.rounds, 2)
+            self.assertEqual([msg['content'] for msg in final.messages if msg['role'] == 'tool'],
+                             ['Error: the pier is blocked', 'A ferry is visible at (12, 27).'])
+            self.assertNotIn('I reached the dock!', str(final.messages))
+            reply = 'The pier is blocked, but I can see a ferry.'
+            finish(final, reply)
+            self.assertEqual(run.call_count, 2)
+        self.assertEqual(bot.client.calls, [('whisper', 'Alice', reply)])
+        self.assertEqual([m['role'] for m in bot.histories['w:Alice']], ['user', 'assistant'])
+        self.assertFalse(bot._replying or bot._llm_pending)
+        self.assertTrue(bot._jobs.empty())
+
+    def test_final_explanation_cannot_call_tools_or_start_another_round(self):
+        bot = self._bot()
+        bot._handle_result(self._text_result(
+            reply='', rounds=1, tool_calls=[ToolCall('check', 'inventory', {})]))
+        final = bot._jobs.get_nowait()
+        self.assertIsNone(final.tools)
+        with patch('tmw_npc.npc.run_tool') as run:
+            bot._handle_result(self._text_result(
+                reply='', rounds=final.rounds, tools=final.tools,
+                tool_calls=[ToolCall('act', 'sit', {})]))
+            run.assert_not_called()
+        self.assertTrue(bot._jobs.empty())
+
+    def test_explicitly_disabled_followups_stay_disabled(self):
+        bot = self._bot()
+        bot.cfg['tool_rounds'] = 0
+        bot._handle_result(self._text_result(
+            reply='', tool_calls=[ToolCall('check', 'inventory', {})]))
+        self.assertTrue(bot._jobs.empty())
 
 
 class MemoryTest(unittest.TestCase):

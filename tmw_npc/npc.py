@@ -2347,7 +2347,7 @@ class NpcBot:
     def _retry_job(self, res: LlmResult, why: str,
                    *, drop_ambient: bool = False) -> None:
         """Requeue a reply job once, keeping its messages and tools."""
-        log.warning('%s. Raw message: %r', why, res.message)
+        log.warning('%s', why)
         messages = res.messages
         if drop_ambient:
             messages = [
@@ -2600,19 +2600,30 @@ class NpcBot:
                 # Only a landing can provide the next step's map context.
                 needs_grounding = False
                 res.reply = ''
+            # A lookup on the last tool round still needs a chance to answer.
+            # The extra turn cannot take actions or extend the tool budget.
+            limit = self.cfg['tool_rounds']
+            final_answer = (res.kind == 'reply' and needs_grounding and bool(res.tools)
+                            and limit > 0 and res.rounds == limit)
             if ((needs_grounding or
                  (silent and res.kind == 'reply' and not self._dialog
                   and not (self._walk_turn and self._walk_turn.request is res)))
                     and res.message
                     and res.kind not in ('walk_result', 'npc_range')
-                    and res.rounds < self.cfg['tool_rounds']):
+                    and (res.rounds < limit or final_answer)):
                 feedback = [{'role': 'tool', 'tool_call_id': tid,
                              'content': r} for tid, r in results.items()]
                 assistant = res.message
                 if needs_grounding and res.reply:
                     assistant = dict(assistant, content=None)
                 messages = res.messages + [assistant] + feedback
-                if needs_grounding:
+                if final_answer:
+                    messages.append({'role': 'user', 'content':
+                                     'Answer the player now in plain text. Stick to what you observed. '
+                                     'Do not claim arrival or success without confirmation. '
+                                     'If blocked, explain what you know without guessing the cause. '
+                                     'Do not call tools or promise further actions.'})
+                elif needs_grounding:
                     messages.append({'role': 'user', 'content':
                                      'Consider the tool results and decide how to respond. '
                                      'You may decline. Do not repeat guesses or claim a '
@@ -2621,7 +2632,7 @@ class NpcBot:
                     key=res.key, channel=res.channel, sender=res.sender,
                     user_text=res.user_text,
                     messages=messages,
-                    kind=res.kind, tools=res.tools if needs_grounding else None,
+                    kind=res.kind, tools=res.tools if needs_grounding and not final_answer else None,
                     rounds=res.rounds + 1, generation=res.generation),
                     slow=res.kind in ('afterthought', 'chime'))
                 if needs_grounding:
@@ -2674,7 +2685,7 @@ class NpcBot:
             if (res.kind not in ('walk_result', 'npc_range')
                     and not res.reply.strip() and not res.error
                     and res.retries < self.cfg['reply_retries']):
-                self._retry_job(res, f'Empty {res.kind} reply, retrying')
+                self._retry_job(res, f'Empty text in {res.kind}, retrying')
             return
         summary = ' '.join(spoken)
         if not summary:

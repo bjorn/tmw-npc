@@ -91,8 +91,7 @@ def affordable_target(current: int, points: int) -> int:
     return current
 
 
-# Commands whose results carry information the model may want to react
-# to; their outputs are fed back for one follow-up turn.
+# Give the model these results before it answers the player.
 QUERY_TOOLS = {'state', 'inventory', 'map', 'reachable_exits', 'item_lore'}
 
 REMEMBER_SPEC = {
@@ -567,6 +566,10 @@ def run_tool(client, name: str, args: dict, *, channel: str,
         result = (execute_tool_command(client, cmd, args, notify=notify)
                   if notify is not None
                   else execute_tool_command(client, cmd, args))
+        if name == 'map' and result.startswith('Map around '):
+            return (result + '\n@ is you, . is walkable and # is blocked for an unknown reason. '
+                    'W marks a warp, $ an item and N, M or m a nearby being. '
+                    'This grid does not show terrain, materials or scenery.')
         if name == 'use':
             return f'Requested use of {item_name(item.name_id)} at index {index}.'
         if name == 'stat':

@@ -166,7 +166,11 @@ See `npc-config.example.json` for every option. Highlights:
   tool calls dispatched onto tmw-mcp commands, so the character can
   speak, emote, sit, walk and more instead of only talking.
   `tool_allow` (null = the safe default set) picks which commands are
-  exposed. `walk` uses the full requested destination, with long
+  exposed. `tool_rounds` (default 1) limits follow-ups with tools.
+  If the last round needs a lookup result or an error explained, Inferious
+  gets one final chance to answer without tools. Set `tool_rounds` to
+  zero to disable follow-ups.
+  `walk` uses the full requested destination, with long
   walks split into shorter segments by tmw-mcp. With a game client
   that supports warp-aware walking, pass `name` instead of `x`
   and `y` to walk next to a visible player or NPC. If no adjacent tile is

@@ -62,7 +62,7 @@ class Completion:
     message: dict = field(default_factory=dict)  # raw, for follow-ups
 
 
-def parse_completion(data: dict) -> Completion:
+def parse_completion(data: dict, *, allow_empty_text: bool = False) -> Completion:
     """Extract content and tool calls from a completion response."""
     try:
         message = data['choices'][0]['message']
@@ -90,7 +90,7 @@ def parse_completion(data: dict) -> Completion:
         except (KeyError, TypeError, AttributeError):
             log.warning('Skipping malformed tool call')
 
-    if not tool_calls and not content.strip():
+    if not tool_calls and not content.strip() and not allow_empty_text:
         raise LlmError('LLM returned an empty reply')
     return Completion(content=content, tool_calls=tool_calls,
                       message=message)
@@ -142,7 +142,9 @@ class ChatClient:
                 data = json.loads(raw)
                 if isinstance(data, dict) and isinstance(data.get('usage'), dict):
                     usage = data['usage']
-                return parse_completion(data)
+                # The game thread can re-ask for blank speech within its
+                # reply retry limit. No tools are available on that retry.
+                return parse_completion(data, allow_empty_text=kind == 'reply' and not tools)
             except urllib.error.HTTPError as e:
                 status, error = e.code, 'HTTPError'
                 with e:
