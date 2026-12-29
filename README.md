@@ -234,6 +234,9 @@ See `npc-config.example.json` for every option. Highlights:
   An invalid response or missing tool call is retried after three seconds.
   After three failed attempts at the same step, it cancels the menu or
   reconnects if there is no safe cancel.
+  Some scripts end with speech or a server message naming the NPC.
+  Inferious remembers that response and stays connected if no window
+  follows. An NPC calling his name leaves the chat queue free for players.
   A rolling in-memory timeline gives later chat turns the NPC's
   recent lines, numbered menu options, and the labels of selected
   answers, along with received items, walk outcomes, and other game events.

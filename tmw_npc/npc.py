@@ -191,7 +191,7 @@ class DialogSession:
     request: LlmResult | None = None
     range_feedback: str = ''
     storage: StorageSession | None = None
-    public_reply: bool = False
+    message_reply: bool = False
 
 
 @dataclass
@@ -502,17 +502,24 @@ class NpcBot:
             self._queue_text(f'w:{data.sender}', 'whisper',
                              data.sender, data.message)
         elif etype == 'chat':
-            if data.block_id == 0 and self._handle_npc_range_notice(data.message):
+            if data.block_id == 0:
+                # The server also uses the chat echo packet for script messages.
+                self._handle_npc_notice(data.message)
                 return
-            if data.block_id == 0 or (client and data.block_id == client.account_id):
+            if client and data.block_id == client.account_id:
                 return  # our own echo
             sender, text = split_chat_message(data.message)
             dialog = self._dialog
             if dialog and data.block_id == dialog.npc_id and text:
                 # Some scripts use npctalk and end without opening a window.
-                # A line mentioning us is still an observation, not a request.
-                dialog.public_reply = True
+                dialog.message_reply = True
                 self._record_recent_event(f'{dialog.label} said: {text}')
+                return
+            if _TOOLS_AVAILABLE and data.block_id >= FIRST_NPC_BLOCK_ID:
+                # A script can address us after Close, e.g. to start a race.
+                # Leave the chat queue available for players.
+                if self.mention.search(text):
+                    self._record_recent_event(f'{sender or "NPC"} said: {text}')
                 return
             if (self._ambient is not None
                     and not self._sender_ignored(sender)):
@@ -650,22 +657,27 @@ class NpcBot:
             self._record_recent_event(f'Clicked {self._dialog.label} to start dialog.')
         return result
 
-    def _handle_npc_range_notice(self, message: str) -> bool:
+    def _handle_npc_notice(self, message: str) -> None:
         dialog = self._dialog
-        if (dialog is None or dialog.request is None or dialog.steps or dialog.pages
+        if (dialog is None or dialog.steps or dialog.pages or dialog.storage
                 or dialog.action or dialog.range_feedback
                 or self.client.npc_id != dialog.npc_id):
-            return False
+            return
         sender, text = split_chat_message(message)
         text = text.removeprefix('##B').strip()
-        if not ((sender == dialog.label and text == 'Please move closer.')
+        if ((sender == dialog.label and text == 'Please move closer.')
                 or (sender == 'Server'
                     and text == 'You need to move closer to interact with this npc.')):
-            return False
-        self._dialog = None
-        self.client._reset_npc_dialog()
-        self._prompt_npc_range_failure(dialog, text)
-        return True
+            self._dialog = None
+            self.client._reset_npc_dialog()
+            self._prompt_npc_range_failure(dialog, text)
+            return
+        # A script can narrate an action with message() and end. There is
+        # no block ID on this packet, so require the active NPC's name.
+        if dialog.label and text and (sender == dialog.label or
+                                      (not sender and text.startswith(dialog.label + ' '))):
+            dialog.message_reply = True
+            self._record_recent_event(f'Server message: {message}')
 
     def _prompt_npc_range_failure(self, dialog: DialogSession, text: str) -> None:
         update = f'You were too far from {dialog.label}: {text}'
@@ -1176,14 +1188,14 @@ class NpcBot:
         if dialog is None or dialog.job_key or time.monotonic() < dialog.deadline:
             return
         client = self.client
-        # Give a real dialog following public speech the full response window.
-        if (dialog.public_reply and not dialog.action and not dialog.steps and not dialog.pages
+        # Give a real dialog following a message the full response window.
+        if (dialog.message_reply and not dialog.action and not dialog.steps and not dialog.pages
                 and client.npc_id == dialog.npc_id and not client.npc_dialog):
             self._dialog = None
             client._reset_npc_dialog()
-            log.info('NPC #%d answered in public chat', dialog.npc_id)
+            log.info('NPC #%d answered without a dialog window', dialog.npc_id)
             if self._current_agent_request(dialog.request):
-                self._agent_wake(f'{dialog.label} answered in public chat.')
+                self._agent_wake(f'{dialog.label} answered without a dialog window.')
             return
         if not dialog.action:
             self._abort_dialog('no dialog response')

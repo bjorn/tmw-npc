@@ -2267,6 +2267,60 @@ class HandleResultTest(unittest.TestCase):
         self.assertIn('Guide said: Hello, Npc!', bot._recent_events)
         self.assertFalse(bot.pending)
 
+    def test_server_narration_can_complete_a_click_without_a_dialog_window(self):
+        for line in ('Guide quickly releases a ring of smoke towards the sky!',
+                     'Guide releases smoke. He looks suspicious.',
+                     'Guide : You made it!'):
+            with self.subTest(line=line):
+                bot, packets, npc_id = self._click_guide()
+                body = line.encode() + b'\0'
+                packet = struct.pack('<HH', 0x8e, 4 + len(body)) + body
+                bot.handle_event(*bot.client._handle_packet(parse_packet(0x8e, packet)))
+                self.assertIn(line, bot._prompt_context('Alice'))
+                self.assertFalse(bot.pending)
+                bot._dialog.deadline = 0
+                with patch.object(bot.client, 'quit_cleanly') as quit_game:
+                    bot._dispatch_dialog()
+                    quit_game.assert_not_called()
+                self.assertFalse(bot._dialog or bot._relogin or bot.client.npc_dialog_open)
+                self.assertEqual(packets, [build_npc_click(npc_id)])
+
+    def test_unrelated_notices_and_own_echo_cannot_end_a_dialog(self):
+        bot, _, _ = self._click_guide()
+        for line in ('Npc : Guide waves!', 'Server : Something happened.',
+                     'Guided tours are open.', 'You gained experience.'):
+            bot.handle_event('chat', ChatMessage(0, line))
+        bot.handle_event('chat', ChatMessage(123, 'Guide waves!'))
+        bot._dialog.deadline = 0
+        with patch.object(bot.client, 'quit_cleanly') as quit_game:
+            bot._dispatch_dialog()
+            quit_game.assert_called_once_with()
+
+    def test_server_notice_still_allows_a_later_menu(self):
+        bot, packets, npc_id = self._click_guide()
+        bot.handle_event('chat', ChatMessage(0, 'Guide offers a challenge.'))
+        bot._dispatch_dialog()
+        self.assertTrue(bot.client.npc_dialog_open)
+        bot.handle_event(*bot.client._handle_packet(NpcChoice(
+            npc_id=npc_id, choices=['Ready', 'Wait'])))
+        bot._dispatch_dialog()
+        job = bot._jobs.get_nowait()
+        self.assertIn('1. Ready', job.messages[-1]['content'])
+        self.assertEqual(packets, [build_npc_click(npc_id)])
+
+    def test_npc_shout_after_close_is_an_observation_and_leaves_chat_free(self):
+        bot, _, npc_id = self._open_menu()
+        bot._dispatch_dialog()
+        self._dialog_reply(bot, bot._jobs.get_nowait(), ToolCall('m', 'npc_choose', {'choice': 1}))
+        bot.handle_event(*bot.client._handle_packet(NpcClose(npc_id=npc_id)))
+        bot._dispatch_dialog()
+        bot.handle_event('chat', ChatMessage(npc_id, 'Guide : Run Npc, run!'))
+        self.assertFalse(bot.pending)
+        self.assertIn('Guide said: Run Npc, run!', bot._recent_events)
+        bot.handle_event('chat', ChatMessage(123, 'Alice : Npc, follow me!'))
+        self.assertEqual(list(bot.pending), ['p:Alice'])
+        self.assertFalse(bot.client._follow_target_name)
+
     def test_npc_chat_does_not_hide_dialog_or_unrelated_timeout(self):
         for speaker, real_message in ((123, False), (110000001, True)):
             with self.subTest(speaker=speaker):
