@@ -15,6 +15,7 @@ from tmw_mcp.items import item_name
 from tmw_mcp.maps import load_collision
 
 from .chatlogic import clean_reply, reply_budget, reply_prefix
+from .item_actions import use_index
 from .shops import SHOP_TOOLS, shop_spec
 from .storage import CLOSED, STORAGE_TOOLS, storage_spec
 from .world import NPC_INTERACTION_RANGE
@@ -127,7 +128,10 @@ TOOL_USAGE_NOTE = (
     'Physical actions only happen through tools: to sit, stand, '
     'walk, pick something up or show an emote, call that tool; '
     'writing *sits* or emote(happy) in your reply does nothing. Call '
-    'shop, stat, skill_up, drop, exploration and cancellation tools alone. '
+    'shop, stat, skill_up, exploration and cancellation tools alone. '
+    'For a timed activity you choose to join, you can call use for each supply '
+    'and drop once in the same reply, in your chosen order. Optionally finish '
+    'with hunt, attack or walk. Each item must be confirmed before the next step. '
     'You can include a spoken reply with a tool call. Never announce an action in '
     'text without calling its tool in the same turn. Always pass '
     'every required '
@@ -214,8 +218,9 @@ def build_tool_specs(allow: list[str] | None,
                         })
         elif name == 'drop':
             spec = dict(name='drop', description=(
-                'Call alone only if you choose to leave items on the ground for anyone to take. '
-                'Check inventory first. Use one unambiguous unequipped stack.'),
+                'Leave items on the ground for anyone to take. Automatic looting will '
+                'leave them there. Choose only one unequipped stack from the live '
+                'inventory. May accompany use calls and a final hunt, attack or walk.'),
                 parameters={'type': 'object', 'additionalProperties': False,
                             'properties': {
                                 'item': {'type': 'string', 'description': 'Exact name or item type ID'},
@@ -346,7 +351,8 @@ def _closest_talking_tile(cmap, start, target, occupied):
     return best
 
 
-def _walk_to_named_being(client, name, notify=None, *, npc_only=False) -> str:
+def _named_destination(client, name, *, npc_only=False):
+    """Find a reachable tile without interrupting the current walk."""
     if not isinstance(name, str) or not name.strip():
         return 'Error: walk name must be a nonempty string'
     matches = [b for b in client.beings.values()
@@ -389,6 +395,14 @@ def _walk_to_named_being(client, name, notify=None, *, npc_only=False) -> str:
         proximity = 'within talking range of'
     else:
         return f'Error: no reachable unoccupied tile next to {target.name}'
+    return x, y, proximity, target.name
+
+
+def _walk_to_named_being(client, name, notify=None, *, npc_only=False) -> str:
+    destination = _named_destination(client, name, npc_only=npc_only)
+    if isinstance(destination, str):
+        return destination
+    x, y, proximity, target = destination
     outcome = None
 
     def on_walk_done(success, x, y):
@@ -400,8 +414,43 @@ def _walk_to_named_being(client, name, notify=None, *, npc_only=False) -> str:
 
     client.walk_path(x, y, callback=on_walk_done, avoid_warps=True)
     if outcome is False:
-        return f'Error: no walkable route {proximity} {target.name}'
-    return f'Walking {proximity} {target.name} at ({x}, {y})'
+        return f'Error: no walkable route {proximity} {target}'
+    return f'Walking {proximity} {target} at ({x}, {y})'
+
+
+def check_walk(client, args):
+    """Avoid spending supplies for a destination already known to be invalid."""
+    if set(args) == {'name'} and 'go_to_exit' in _SPECS:
+        destination = _named_destination(client, args['name'])
+        if isinstance(destination, str) and destination.startswith('Error'):
+            return destination
+        return ''
+    if set(args) != {'x', 'y'} or any(type(n) is not int or not 0 <= n < 1024
+                                       for n in args.values()):
+        return 'Error: choose a walk destination by name or coordinates'
+    p = client.player
+    x, y = args['x'], args['y']
+    cmap = load_collision(p.map_name)
+    if cmap is None:
+        if max(abs(x - p.x), abs(y - p.y)) > 20:
+            return f'Error: no collision data for a long walk on {p.map_name}'
+    elif cmap.find_path(p.x, p.y, x, y) is None:
+        return f'Error: no walkable route to ({x},{y}) on {p.map_name}'
+    return ''
+
+
+def check_combat(client, name, args):
+    if name == 'attack':
+        target = args.get('target_id')
+        if set(args) != {'target_id'} or type(target) is not int:
+            return 'Error: target_id must be an integer'
+        being = client.beings.get(target)
+        if target == client.account_id or being is None or not is_monster(being):
+            return f'Error: #{target} is not a visible monster'
+    elif name == 'hunt':
+        if set(args) != {'monster_name'} or not isinstance(args['monster_name'], str):
+            return 'Error: monster_name must be a string'
+    return ''
 
 
 def run_tool(client, name: str, args: dict, *, channel: str,
@@ -412,7 +461,7 @@ def run_tool(client, name: str, args: dict, *, channel: str,
     """
     args = dict(args)
     if name == 'drop':
-        return 'Error: dropping requires a standalone decision in a direct reply'
+        return 'Error: dropping requires an item decision in a direct reply'
     if name in STORAGE_TOOLS:
         return ('Error: storage is busy with another interaction.'
                 if getattr(client, 'storage_status', None) else CLOSED)
@@ -425,16 +474,9 @@ def run_tool(client, name: str, args: dict, *, channel: str,
             not cfg.get('use_tools', True) or name not in allowed):
         return f'Error: {name} is disabled'
     if name in COMBAT_TOOLS:
-        if name == 'attack':
-            target = args.get('target_id')
-            if type(target) is not int:
-                return 'Error: target_id must be an integer'
-            being = client.beings.get(target)
-            if (target == client.account_id or being is None
-                    or not is_monster(being)):
-                return f'Error: #{target} is not a visible monster'
-        elif name == 'hunt' and not isinstance(args.get('monster_name'), str):
-            return 'Error: monster_name must be a string'
+        error = check_combat(client, name, args)
+        if error:
+            return error
 
     if name == 'follow':
         target = args.get('target')
@@ -536,14 +578,15 @@ def run_tool(client, name: str, args: dict, *, channel: str,
                 return f'Error: no visible floor item with id {iid}'
         args = {'item_id': iid}
         cmd = 'pickup'
-    elif name in ('equip', 'use'):
-        if name == 'use':
-            if set(args) not in ({'index'}, {'name'}):
-                return 'Error: specify one inventory index or item name'
-            if 'index' in args and type(args['index']) is not int:
-                return 'Error: inventory index must be an integer'
-            if 'name' in args and (not isinstance(args['name'], str) or not args['name'].strip()):
-                return 'Error: item name must be a nonempty string'
+    elif name == 'use':
+        try:
+            index = use_index(client.inventory, args, item_name)
+        except ValueError as exc:
+            return f'Error: {exc}'
+        item = client.inventory[index]
+        args = {'index': index}
+        cmd = name
+    elif name == 'equip':
         index = args.get('index')
         if index is None:
             want = str(args.get('name', '')).strip().lower()
@@ -563,10 +606,6 @@ def run_tool(client, name: str, args: dict, *, channel: str,
             if index not in client.inventory:
                 return f'Error: no inventory item at index {index}'
         args = {'index': index}
-        if name == 'use':
-            item = client.inventory[index]
-            if item.amount <= 0 or item.item_type != 0:  # tmwAthena ItemType::USE
-                return f'Error: no usable item at inventory index {index}'
         cmd = name
     elif name == 'whisper':
         # The sender is fixed by the conversation; models cannot

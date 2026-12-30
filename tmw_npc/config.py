@@ -65,10 +65,10 @@ DEFAULTS: dict = {
     'ignore_senders': [],
 
     # Rate limiting.
-    'min_reply_interval': 5.0,   # seconds between any two replies
-    'sender_cooldown': 15.0,     # seconds between public replies to one sender
-    'whisper_cooldown': 5.0,     # seconds between whisper replies to one sender
-    'debounce_seconds': 1.5,     # gather burst messages before replying
+    'min_reply_interval': 2.0,   # seconds between any two replies
+    'sender_cooldown': 3.0,      # seconds between public replies to one sender
+    'whisper_cooldown': 2.0,     # seconds between whisper replies to one sender
+    'debounce_seconds': 0.5,     # gather burst messages before replying
     'max_queue_seconds': 120.0,  # drop messages queued longer than this
     'history_length': 8,         # context messages kept per sender
     'ambient_lines': 8,          # recent public chat lines in context; 0 off

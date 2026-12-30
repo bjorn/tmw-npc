@@ -17,8 +17,9 @@ beyond the Python standard library.
   the bot's character name (whole word, case-insensitive), the line
   is queued for a reply in public chat.
 - Whispers get a whispered reply.
-- Messages from one sender are debounced for a short window so a
-  burst becomes a single LLM request.
+- Messages from one sender are grouped for half a second by default.
+  A correction arriving while Inferious is thinking supersedes the
+  unfinished decision. The next request includes both messages.
 - A global minimum interval and a per-sender cooldown keep the bot
   from spamming; messages stuck in the queue too long are dropped.
 - Answers and follow-ups can span up to four chat lines. Explicit line breaks
@@ -28,12 +29,12 @@ beyond the Python standard library.
   public comments stay on one line.
 - A short per-sender history is kept so follow-up questions have
   context.
-- Chat prompts show current server-reported load and free capacity. With a
-  weight-aware `tmw-mcp`, inventory and floor previews show unit and stack
-  weights from client item data, in the same units as the server counter.
-  Heavy stacks appear first in the short carried-items preview. Pickup
-  requests that would exceed known capacity are refused before queuing;
-  unknown item weights are not assumed to be zero. The server still decides
+- Chat prompts show current load, free capacity and every occupied inventory
+  slot with its item ID, name and quantity. With a weight-aware `tmw-mcp`,
+  the twelve heaviest stacks and nearby floor items also show weights
+  in the same units as the server counter. Pickup requests that would
+  exceed known capacity are refused before queuing. Unknown weights
+  are not assumed to be zero. The server still decides
   whether any requested pickup succeeds. During a hunt, the client waits
   at least half a second between pickup requests and skips vanished drops
   to avoid flooding the server when loot piles up.
@@ -165,9 +166,10 @@ See `npc-config.example.json` for every option. Highlights:
   seconds (default 300). If the last failure was a timeout, he first
   sends a small health check and stays online if it succeeds. He never
   repeats the timed-out player request.
-- `min_reply_interval`, `sender_cooldown`, `whisper_cooldown`: rate
-  limits. `sender_cooldown` covers public chat, `whisper_cooldown`
-  private whispers; each is per-sender, `min_reply_interval` is global.
+- `min_reply_interval` defaults to 2 seconds globally. The per-sender
+  limits are `sender_cooldown` (3 seconds for public chat) and
+  `whisper_cooldown` (2 seconds for whispers). `debounce_seconds`
+  controls the initial wait for more lines from the same sender.
 - `use_tools`, `tool_allow`: when on (default), replies are OpenAI
   tool calls dispatched onto tmw-mcp commands, so the character can
   speak, emote, sit, walk and more instead of only talking.
@@ -206,9 +208,14 @@ See `npc-config.example.json` for every option. Highlights:
   separate from chat and quest notes. The log omits player names and
   messages. Set `memory_file` to `""` or omit `travel_log` from a custom
   `tool_allow` to disable both recording and lookup.
-- `use` activates one carried usable item by exact `name` or inventory `index`
-  during a direct reply. It is separate from `equip`; the game server
-  decides whether the item takes effect.
+- In a direct reply Inferious can choose several `use` calls and one
+  `drop` in any order, optionally followed by `hunt`, `attack` or `walk`.
+  Each `use` selects one usable item by exact `name` or inventory `index`.
+  The controller checks the requested quantities up front and waits for
+  server confirmation between steps. A rejection, timeout, changed stack
+  or warp stops the sequence. Unconfirmed actions are never retried.
+  Countdown messages from a game NPC who addressed Inferious appear in
+  context with their age. They never trigger actions on their own.
 - Inferious treats stat advice as a suggestion. He sees how far his
   unspent points could raise each attribute on its own. He can decline,
   discuss his build or choose an attribute and target. The controller
@@ -238,10 +245,8 @@ See `npc-config.example.json` for every option. Highlights:
   This needs a `tmw-mcp` checkout with storage support.
 - If Inferious decides to leave items on the ground, `drop` takes a count
   or `all` from a single unequipped stack by item name or type ID. Anyone
-  can pick them up. A missing inventory acknowledgement is never retried.
-- Inventory distinguishes slot numbers from item type IDs. Inferious
-  can check the full `inventory` for names, type IDs and quantities
-  missing from the short prompt preview.
+  can pick them up. Use a recent `tmw-mcp` so automatic hunting leaves
+  deliberately dropped items on the ground.
 - `reachable_exits` lists warp tiles reachable on the current map,
   with labels, destination maps, and arrival coordinates when the
   installed game client and map data provide them. `go_to_exit` walks

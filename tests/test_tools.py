@@ -74,6 +74,7 @@ class StubClient:
         self.skills = None
         self.last_skill_raise = None
         self.npc_dialog_open = False
+        self.storage_status = None
         self.map_conn = SimpleNamespace(send_packet=lambda *a: None)
 
     def nearby_beings(self, radius=20):
@@ -810,7 +811,7 @@ class HandleResultTest(unittest.TestCase):
                 self.assertEqual(job.user_text, text)
                 self.assertIn(text, job.messages[-1]['content'])
                 self.assertFalse(sent)
-                self.assertIsNone(bot._pending_drop)
+                self.assertIsNone(bot._item_turn)
                 self.assertIsNone(bot._shop)
 
     def _storage_call(self, bot, action, **args):
@@ -1211,7 +1212,7 @@ class HandleResultTest(unittest.TestCase):
             self.assertFalse(bot._recent_events)
             bot.handle_event(*c._handle_packet(InventoryRemove(index=27, amount=2)))
             self.assertIn('confirmed removal of 2 x Iten', bot._recent_events[-1])
-            self.assertIsNone(bot._pending_drop)
+            self.assertIsNone(bot._item_turn)
 
     def test_invalid_or_stale_drop_never_sends_a_packet(self):
         for case in ('slot', 'equipped', 'ambiguous', 'missing', 'boolean', 'extra',
@@ -1242,7 +1243,7 @@ class HandleResultTest(unittest.TestCase):
                 elif case == 'unoffered':
                     res.tools = []
                 bot._handle_result(res)
-                self.assertIsNone(bot._pending_drop)
+                self.assertIsNone(bot._item_turn)
                 self.assertFalse(any(p[:2] == b'\xa2\x00' for p in sent))
 
     def test_inventory_query_gives_the_model_the_whole_inventory(self):
